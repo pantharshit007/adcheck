@@ -276,6 +276,15 @@
       await ensureSettings();
 			await syncBlockedRouteRules();
 			return { ok: true, statuses: blockingStatus, installedCount: (await chrome.declarativeNetRequest.getSessionRules()).length };
+		case "GET_TAB_BLOCKED_ROUTES_COUNT": {
+      await ensureSettings();
+      await blockingSync.catch(() => {});
+      const tabId = sender.tab?.id;
+      if (typeof tabId !== "number") {
+        return { ok: true, installedCount: 0 };
+      }
+      return { ok: true, installedCount: getInstalledBlockedCountForTab(tabId) };
+    }
 		case "EXECUTE_SITE_OVERRIDE_SCRIPT": {
         const tabId = sender.tab?.id;
         const hasInlineCode = typeof message.scriptCode === "string" && message.scriptCode.trim().length > 0;
@@ -362,9 +371,45 @@
 
   let blockingSync = Promise.resolve();
   let blockingStatus: { value: string; state: string; message: string }[] = [];
+  let installedBlockedRuleCount = 0;
+  let excludedBlockedTabIds = new Set<number>();
+  let lastBlockingBroadcastKey = "0:";
+
+  function getInstalledBlockedCountForTab(tabId: number): number {
+    const settings = settingsCache.current;
+    if (!settings.enabled || !settings.blockedRoutesEnabled) {
+      return 0;
+    }
+    if (excludedBlockedTabIds.has(tabId) || isIgnoredPage(tabPages.get(tabId), settings)) {
+      return 0;
+    }
+    return installedBlockedRuleCount;
+  }
+
+  async function notifyBlockedRoutesUpdated(tabs: chrome.tabs.Tab[]): Promise<void> {
+    const broadcastKey = `${installedBlockedRuleCount}:${Array.from(excludedBlockedTabIds).sort((a, b) => a - b).join(",")}`;
+    if (broadcastKey === lastBlockingBroadcastKey) {
+      return;
+    }
+    lastBlockingBroadcastKey = broadcastKey;
+    for (const tab of tabs) {
+      if (typeof tab.id !== "number") continue;
+      if (!parsePageUrl(tab.pendingUrl ?? tab.url)) continue;
+      try {
+        await chrome.tabs.sendMessage(tab.id, {
+          type: "BLOCKED_ROUTES_UPDATED",
+          installedCount: getInstalledBlockedCountForTab(tab.id)
+        } satisfies RuntimeMessage);
+      } catch {
+        // Ignore tabs without an active content script.
+      }
+    }
+  }
+
   function syncBlockedRouteRules(): Promise<void> {
     blockingSync = blockingSync.catch(() => {}).then(installBlockedRules);
     return blockingSync.catch(error => {
+      installedBlockedRuleCount = 0;
       blockingStatus = settingsCache.current.blockedRoutes.map(entry => ({value: entry.value, state: "saved", message: `Could not synchronize with Chrome: ${String(error)}`}));
     });
   }
@@ -421,9 +466,14 @@
     try {
       await dnr.updateSessionRules({removeRuleIds: existing.filter(rule => rule.id >= BLOCKED_ROUTE_RULE_ID_BASE).map(rule => rule.id), addRules: rules});
       blockingStatus = statuses;
+      installedBlockedRuleCount = rules.length;
+      excludedBlockedTabIds = new Set(ignoredTabIds);
     } catch (error) {
+      installedBlockedRuleCount = 0;
+      excludedBlockedTabIds = new Set(ignoredTabIds);
       blockingStatus = statuses.map(status => status.state === "installed" ? {...status, state: "saved", message: `Installation failed: ${String(error)}`} : status);
     }
+    void notifyBlockedRoutesUpdated(tabs);
   }
 
   async function readWindowGlobals(

@@ -48,6 +48,8 @@
 		'<svg class="adcheck-copy-icon" viewBox="0 0 16 16" width="11" height="11" fill="none" aria-hidden="true"><rect x="5" y="5" width="8" height="9" rx="1.5" stroke="currentColor" stroke-width="1.5"/><path d="M3.5 10.5H3A1.5 1.5 0 0 1 1.5 9V3A1.5 1.5 0 0 1 3 1.5h6A1.5 1.5 0 0 1 10.5 3v.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>';
 	const CHECK_ICON_SVG =
 		'<svg class="adcheck-copy-icon" viewBox="0 0 16 16" width="11" height="11" fill="none" aria-hidden="true"><path d="M3 8.5L6.5 12L13 4.5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+	const FAIL_ICON_SVG =
+		'<svg class="adcheck-copy-icon" viewBox="0 0 16 16" width="11" height="11" fill="none" aria-hidden="true"><path d="M4 4L12 12M12 4L4 12" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>';
 	const HELP_COPY = {
 		bundles: "Checks whether the ad script made a network request on this page.",
 		classNames: "Looks through the page for elements using this CSS class name.",
@@ -85,6 +87,10 @@
 		infoTooltipHideTimeout: number | null;
 		filterMode: "all" | "failed";
 		collapsedGroups: Set<string>;
+		openDisclosures: Set<string>;
+		copyFeedback: Map<string, "copied" | "failed">;
+		installedBlockedRoutesCount: number;
+		lastBlockedBannerKey: string;
 	} = {
 		settings: AdCheckShared.cloneDefaultSettings(),
 		snapshot: createEmptySnapshot(),
@@ -112,7 +118,14 @@
 		infoTooltipHideTimeout: null,
 		filterMode: "all",
 		collapsedGroups: new Set<string>(),
+		openDisclosures: new Set<string>(),
+		copyFeedback: new Map<string, "copied" | "failed">(),
+		installedBlockedRoutesCount: 0,
+		lastBlockedBannerKey: "",
 	};
+
+	const copyPayloads = new Map<string, string>();
+	const copyResetTimers = new Map<string, number>();
 
 	if (!pageWindow.__ADCHECK_BOOTSTRAPPED__) {
 		pageWindow.__ADCHECK_BOOTSTRAPPED__ = true;
@@ -120,6 +133,43 @@
 	}
 
 	async function bootstrap(): Promise<void> {
+		let resolveReady: () => void = () => undefined;
+		const ready = new Promise<void>((resolve) => {
+			resolveReady = resolve;
+		});
+
+		chrome.runtime.onMessage.addListener((message: RuntimeMessage) => {
+			if (message.type === "NETWORK_ACTIVITY_UPDATED") {
+				void ready.then(() => syncNetworkAndRefresh(false));
+			}
+
+			if (message.type === "BLOCKED_ROUTES_UPDATED") {
+				state.installedBlockedRoutesCount =
+					typeof message.installedCount === "number" && message.installedCount > 0
+						? message.installedCount
+						: 0;
+				renderWidget();
+			}
+
+			if (message.type === "START_SITE_PICKER") {
+				void startSitePicker();
+			}
+
+			if (message.type === "CANCEL_SITE_PICKER") {
+				stopSitePicker();
+			}
+
+			if (message.type === "TOGGLE_WIDGET") {
+				void ready.then(() => {
+					if (state.settings.enabled && !shouldIgnoreCurrentPage(state.settings)) {
+						void persistCollapsedState(!state.settings.widgetCollapsed);
+					}
+				});
+			}
+
+			return undefined;
+		});
+
 		await syncSiteOverride();
 		const settings = await loadSettings();
 
@@ -132,28 +182,7 @@
 		});
 
 		await applySettings(settings);
-
-		chrome.runtime.onMessage.addListener((message: RuntimeMessage) => {
-			if (message.type === "NETWORK_ACTIVITY_UPDATED") {
-				void syncNetworkAndRefresh(false);
-			}
-
-			if (message.type === "START_SITE_PICKER") {
-				void startSitePicker();
-			}
-
-			if (message.type === "CANCEL_SITE_PICKER") {
-				stopSitePicker();
-			}
-
-			if (message.type === "TOGGLE_WIDGET") {
-				if (state.settings.enabled && !shouldIgnoreCurrentPage(state.settings)) {
-					void persistCollapsedState(!state.settings.widgetCollapsed);
-				}
-			}
-
-			return undefined;
-		});
+		resolveReady();
 
 		chrome.storage.onChanged.addListener((changes, areaName) => {
 			if (areaName === "sync" && changes[AdCheckShared.STORAGE_KEY]) {
@@ -639,7 +668,29 @@
 		}
 
 		ensureWidget();
+		void refreshInstalledBlockedRoutesCount();
 		await runChecks(true);
+	}
+
+	async function refreshInstalledBlockedRoutesCount(): Promise<void> {
+		if (!state.settings.enabled || !state.settings.blockedRoutesEnabled || shouldIgnoreCurrentPage(state.settings)) {
+			if (state.installedBlockedRoutesCount !== 0) {
+				state.installedBlockedRoutesCount = 0;
+				renderWidget();
+			}
+			return;
+		}
+
+		const response = await sendMessage<{ ok?: boolean; installedCount?: number }>({
+			type: "GET_TAB_BLOCKED_ROUTES_COUNT",
+		});
+		if (response && typeof response.installedCount === "number") {
+			const nextCount = Math.max(0, response.installedCount);
+			if (state.installedBlockedRoutesCount !== nextCount) {
+				state.installedBlockedRoutesCount = nextCount;
+				renderWidget();
+			}
+		}
 	}
 
   let checkGeneration = 0;
@@ -831,87 +882,179 @@
         (entry.matchedChecks?.includes(bundleName) || AdCheckShared.matchesBundle(bundleName, entry.url, entry.resourceType));
       const matchingHistory = state.networkState.history.filter(matches);
       const matchingCompletedEntries = matchingHistory.filter(entry => entry.status === "completed" && entry.statusCode !== undefined && entry.statusCode >= 200 && entry.statusCode < 400);
-      const matchingCompleted = matchingCompletedEntries[0];
-      const matchingError = matchingHistory.find(entry => entry.status === "error" || (entry.statusCode ?? 0) >= 400);
+      const matchingErrorEntries = matchingHistory.filter(entry => entry.status === "error" || (entry.statusCode ?? 0) >= 400);
       const matchingActiveEntries = state.networkState.activeRequests.filter(matches);
-      const matchingActive = matchingActiveEntries[0];
-      // Scripts the page loaded before AdCheck started tracking this tab (for example
-      // after an extension reload) are only visible through Resource Timing.
-      const matchingPerformanceEntries = matchingHistory.length || matchingActiveEntries.length ? [] : performanceEntries.filter(entry =>
+
+      // Reconcile Resource Timing with tracked network requests so scripts loaded
+      // before AdCheck started tracking are still counted without double-counting
+      // requests that already appear in networkState.
+      const trackedCountsByUrl = new Map<string, number>();
+      for (const entry of [...matchingHistory, ...matchingActiveEntries]) {
+        const redacted = AdCheckShared.redactRequestUrl(entry.url) || entry.url;
+        if (redacted) {
+          trackedCountsByUrl.set(redacted, (trackedCountsByUrl.get(redacted) ?? 0) + 1);
+        }
+      }
+      const matchingPerfEntries = performanceEntries.filter(entry =>
         entry.initiatorType === "script" && AdCheckShared.matchesBundle(bundleName, entry.name, "script"));
-      const matchingPerformance = matchingPerformanceEntries[0];
-      const totalNetworkRequests = matchingHistory.length + matchingActiveEntries.length;
+      const perfByUrl = new Map<string, PerformanceResourceTiming[]>();
+      for (const entry of matchingPerfEntries) {
+        const redacted = AdCheckShared.redactRequestUrl(entry.name) || entry.name;
+        const list = perfByUrl.get(redacted) ?? [];
+        list.push(entry);
+        perfByUrl.set(redacted, list);
+      }
+      const extraPerfEntries: { entry: PerformanceResourceTiming; url: string; statusCode: number; loadTimeMs: number }[] = [];
+      for (const [url, list] of perfByUrl) {
+        const trackedCount = trackedCountsByUrl.get(url) ?? 0;
+        const extraCount = Math.max(0, list.length - trackedCount);
+        for (const entry of list.slice(0, extraCount)) {
+          extraPerfEntries.push({
+            entry,
+            url,
+            statusCode: entry.responseStatus ?? 0,
+            loadTimeMs: Math.round(entry.duration),
+          });
+        }
+      }
 
-			if (matchingCompleted) {
-				return {
-					key: `bundle:${bundleName}`,
-					label: bundleName,
-					status: "pass",
-					explanation: HELP_COPY.bundles,
-					detail: `Loaded in ${matchingCompleted.loadTimeMs ?? "?"} ms (HTTP ${matchingCompleted.statusCode}) from ${truncate(matchingCompleted.url, 72)}.`,
-					matchedUrl: matchingCompleted.url,
-					loadTimeMs: matchingCompleted.loadTimeMs,
-					loadCount: matchingCompletedEntries.length,
-					requestCount: totalNetworkRequests,
-				};
-			}
+      const extraPerfConfirmedPass = extraPerfEntries.filter(item => item.statusCode >= 200 && item.statusCode < 400);
+      const extraPerfConfirmedFail = extraPerfEntries.filter(item => item.statusCode >= 400);
+      const extraPerfOpaque = extraPerfEntries.filter(item => item.statusCode === 0);
 
-			if (matchingActive) {
-				return {
-					key: `bundle:${bundleName}`,
-					label: bundleName,
-					status: "pending",
-					explanation: HELP_COPY.bundles,
-					detail: "We can see the script request in flight and are waiting for it to finish.",
-					matchedUrl: matchingActive.url || undefined,
-					requestCount: totalNetworkRequests,
-				};
-			}
+      // Count repeated loads and requests per redacted URL so broad patterns matching
+      // distinct files don't falsely report duplicate installation of one file.
+      const requestCountsByUrl = new Map<string, number>();
+      const confirmedLoadCountsByUrl = new Map<string, number>();
+      const recordRequest = (rawUrl: string) => {
+        const url = AdCheckShared.redactRequestUrl(rawUrl) || rawUrl;
+        if (url) {
+          requestCountsByUrl.set(url, (requestCountsByUrl.get(url) ?? 0) + 1);
+        }
+      };
+      const recordConfirmedLoad = (rawUrl: string) => {
+        const url = AdCheckShared.redactRequestUrl(rawUrl) || rawUrl;
+        if (url) {
+          confirmedLoadCountsByUrl.set(url, (confirmedLoadCountsByUrl.get(url) ?? 0) + 1);
+        }
+      };
 
-			if (matchingError) {
-				return {
-					key: `bundle:${bundleName}`,
-					label: bundleName,
-					status: "fail",
-					explanation: HELP_COPY.bundles,
-					detail: `Request failed${matchingError.statusCode ? ` with HTTP ${matchingError.statusCode}` : ""}${matchingError.error ? ` (${matchingError.error})` : ""} after ${matchingError.loadTimeMs ?? "?"} ms: ${truncate(matchingError.url, 72)}.`,
-					failureMessage: "Bundle request failed before the script finished loading.",
-					matchedUrl: matchingError.url || undefined,
-					loadCount: 0,
-					requestCount: totalNetworkRequests,
-				};
-			}
+      for (const entry of matchingHistory) recordRequest(entry.url);
+      for (const entry of matchingActiveEntries) recordRequest(entry.url);
+      for (const item of extraPerfEntries) recordRequest(item.url);
 
-			if (matchingPerformance) {
-				const statusCode = matchingPerformance.responseStatus ?? 0;
-				const url = AdCheckShared.redactRequestUrl(matchingPerformance.name) || matchingPerformance.name;
-				const loadTimeMs = Math.round(matchingPerformance.duration);
-				const perfSucceeded = matchingPerformanceEntries.filter(entry => (entry.responseStatus ?? 0) < 400);
-				if (statusCode >= 400) {
-					return {
-						key: `bundle:${bundleName}`,
-						label: bundleName,
-						status: "fail",
-						explanation: HELP_COPY.bundles,
-						detail: `Request failed with HTTP ${statusCode} after ${loadTimeMs} ms: ${truncate(url, 72)}.`,
-						failureMessage: "Bundle request failed before the script finished loading.",
-						matchedUrl: url,
-						loadCount: perfSucceeded.length,
-						requestCount: matchingPerformanceEntries.length,
-					};
-				}
-				return {
-					key: `bundle:${bundleName}`,
-					label: bundleName,
-					status: "pass",
-					explanation: HELP_COPY.bundles,
-					detail: `Loaded in ${loadTimeMs} ms${statusCode ? ` (HTTP ${statusCode})` : ""} from ${truncate(url, 72)}. Found in the page's own resource list; reload the page for full request details.`,
-					matchedUrl: url,
-					loadTimeMs,
-					loadCount: perfSucceeded.length,
-					requestCount: matchingPerformanceEntries.length,
-				};
-			}
+      for (const entry of matchingCompletedEntries) recordConfirmedLoad(entry.url);
+      for (const item of extraPerfConfirmedPass) recordConfirmedLoad(item.url);
+
+      const matchedUrls = Array.from(requestCountsByUrl.keys());
+      const maxSameUrlLoads = confirmedLoadCountsByUrl.size > 0
+        ? Math.max(...confirmedLoadCountsByUrl.values())
+        : 0;
+      const maxSameUrlRequests = requestCountsByUrl.size > 0
+        ? Math.max(...requestCountsByUrl.values())
+        : 0;
+
+      const matchingCompleted = matchingCompletedEntries[0];
+      const matchingActive = matchingActiveEntries[0];
+      const matchingError = matchingErrorEntries[0];
+
+      if (matchingCompleted) {
+        return {
+          key: `bundle:${bundleName}`,
+          label: bundleName,
+          status: "pass",
+          explanation: HELP_COPY.bundles,
+          detail: `Loaded in ${matchingCompleted.loadTimeMs ?? "?"} ms (HTTP ${matchingCompleted.statusCode}) from ${truncate(matchingCompleted.url, 72)}.`,
+          matchedUrl: matchingCompleted.url,
+          matchedUrls,
+          loadTimeMs: matchingCompleted.loadTimeMs,
+          loadCount: maxSameUrlLoads,
+          requestCount: maxSameUrlRequests,
+          duplicateUrlCount: matchedUrls.length,
+        };
+      }
+
+      if (extraPerfConfirmedPass.length > 0) {
+        const firstPass = extraPerfConfirmedPass[0];
+        return {
+          key: `bundle:${bundleName}`,
+          label: bundleName,
+          status: "pass",
+          explanation: HELP_COPY.bundles,
+          detail: `Loaded in ${firstPass.loadTimeMs} ms (HTTP ${firstPass.statusCode}) from ${truncate(firstPass.url, 72)}. Found in the page's own resource list; reload the page for full request details.`,
+          matchedUrl: firstPass.url,
+          matchedUrls,
+          loadTimeMs: firstPass.loadTimeMs,
+          loadCount: maxSameUrlLoads,
+          requestCount: maxSameUrlRequests,
+          duplicateUrlCount: matchedUrls.length,
+        };
+      }
+
+      if (matchingActive) {
+        return {
+          key: `bundle:${bundleName}`,
+          label: bundleName,
+          status: "pending",
+          explanation: HELP_COPY.bundles,
+          detail: "We can see the script request in flight and are waiting for it to finish.",
+          matchedUrl: matchingActive.url || undefined,
+          matchedUrls,
+          loadCount: maxSameUrlLoads,
+          requestCount: maxSameUrlRequests,
+          duplicateUrlCount: matchedUrls.length,
+        };
+      }
+
+      if (matchingError) {
+        return {
+          key: `bundle:${bundleName}`,
+          label: bundleName,
+          status: "fail",
+          explanation: HELP_COPY.bundles,
+          detail: `Request failed${matchingError.statusCode ? ` with HTTP ${matchingError.statusCode}` : ""}${matchingError.error ? ` (${matchingError.error})` : ""} after ${matchingError.loadTimeMs ?? "?"} ms: ${truncate(matchingError.url, 72)}.`,
+          failureMessage: "Bundle request failed before the script finished loading.",
+          matchedUrl: matchingError.url || undefined,
+          matchedUrls,
+          loadCount: maxSameUrlLoads,
+          requestCount: maxSameUrlRequests,
+          duplicateUrlCount: matchedUrls.length,
+        };
+      }
+
+      if (extraPerfConfirmedFail.length > 0) {
+        const firstFail = extraPerfConfirmedFail[0];
+        return {
+          key: `bundle:${bundleName}`,
+          label: bundleName,
+          status: "fail",
+          explanation: HELP_COPY.bundles,
+          detail: `Request failed with HTTP ${firstFail.statusCode} after ${firstFail.loadTimeMs} ms: ${truncate(firstFail.url, 72)}.`,
+          failureMessage: "Bundle request failed before the script finished loading.",
+          matchedUrl: firstFail.url,
+          matchedUrls,
+          loadCount: maxSameUrlLoads,
+          requestCount: maxSameUrlRequests,
+          duplicateUrlCount: matchedUrls.length,
+        };
+      }
+
+      if (extraPerfOpaque.length > 0) {
+        const firstOpaque = extraPerfOpaque[0];
+        return {
+          key: `bundle:${bundleName}`,
+          label: bundleName,
+          status: "pass",
+          explanation: HELP_COPY.bundles,
+          detail: `Loaded in ${firstOpaque.loadTimeMs} ms from ${truncate(firstOpaque.url, 72)}. Found in the page's own resource list; reload the page for full request details.`,
+          matchedUrl: firstOpaque.url,
+          matchedUrls,
+          loadTimeMs: firstOpaque.loadTimeMs,
+          loadCount: 0,
+          requestCount: maxSameUrlRequests,
+          duplicateUrlCount: matchedUrls.length,
+        };
+      }
 
 			return {
 				key: `bundle:${bundleName}`,
@@ -980,8 +1123,8 @@
 				values.length > 0
 					? values
 							.map(
-								(valueSummary) =>
-									`<span class="adcheck-attr-chip-group"><code class="adcheck-code-chip">${escapeHtml(valueSummary.value)}</code>${renderCopyButton(valueSummary.value, valueSummary.value ? `Copy ${valueSummary.value}` : "Copy empty value", true)}${valueSummary.count > 1 ? `<span class="adcheck-count-badge">×${valueSummary.count}</span>` : ""}</span>`,
+								(valueSummary, index) =>
+									`<span class="adcheck-attr-chip-group"><code class="adcheck-code-chip">${escapeHtml(valueSummary.value)}</code>${renderCopyButton(`attr:${attributeName}:${index}`, valueSummary.value, valueSummary.value ? `Copy ${valueSummary.value}` : "Copy empty value", true)}${valueSummary.count > 1 ? `<span class="adcheck-count-badge">×${valueSummary.count}</span>` : ""}</span>`,
 							)
 							.join(" ")
 					: status === "pending"
@@ -1329,6 +1472,15 @@
 		state.deadlineAt = null;
 		state.filterMode = "all";
 		state.collapsedGroups.clear();
+		state.openDisclosures.clear();
+		state.copyFeedback.clear();
+		state.installedBlockedRoutesCount = 0;
+		state.lastBlockedBannerKey = "";
+		for (const timer of copyResetTimers.values()) {
+			window.clearTimeout(timer);
+		}
+		copyResetTimers.clear();
+		copyPayloads.clear();
 		hideInfoTooltip();
 		window.removeEventListener("scroll", scheduleInfoTooltipReposition, true);
 		window.removeEventListener("resize", scheduleInfoTooltipReposition);
@@ -1375,7 +1527,7 @@
 		}
 
 		const resolvedTheme = resolveWidgetTheme(state.settings.widgetTheme);
-		const activeBlockedRoutes = getActiveBlockedRoutes(state.settings);
+		const activeBlockedCount = getActiveBlockedRouteCount();
 		const collapsedGroupsList = Array.from(state.collapsedGroups).sort();
 		const signature = JSON.stringify({
 			overrideError,
@@ -1385,7 +1537,7 @@
 			resolvedTheme,
 			filterMode: state.filterMode,
 			collapsedGroups: collapsedGroupsList,
-			blockedRoutes: activeBlockedRoutes.map((entry) => entry.value),
+			activeBlockedCount,
 			hints: state.rowHints,
 			snapshot: {
 				bundles: state.snapshot.bundles,
@@ -1419,7 +1571,7 @@
 
 		const emptyFilterHtml =
 			state.filterMode === "failed" && !sections
-				? `<p class="adcheck-empty-filter-state" role="status">${
+				? `<p class="adcheck-empty-filter-state">${
 						countTotalChecks() === 0
 							? "No checks configured yet."
 							: hasPendingChecks()
@@ -1436,6 +1588,8 @@
 		const blockedBanner = state.shadowRoot.querySelector<HTMLElement>("#adcheckBlockedBanner");
 		const allFilterBtn = state.shadowRoot.querySelector<HTMLButtonElement>('[data-filter-mode="all"]');
 		const failedFilterBtn = state.shadowRoot.querySelector<HTMLButtonElement>('[data-filter-mode="failed"]');
+
+		const savedFocusSelector = captureResultsFocusSelector(results);
 
 		hideInfoTooltip();
 		widget?.classList.toggle("is-collapsed", state.settings.widgetCollapsed);
@@ -1465,15 +1619,19 @@
 			failedFilterBtn.textContent = failedCount > 0 ? `Failed (${failedCount})` : "Failed";
 		}
 		if (blockedBanner) {
-			if (activeBlockedRoutes.length > 0) {
-				const routeLabel = activeBlockedRoutes.length === 1 ? "route" : "routes";
-				blockedBanner.classList.remove("is-hidden");
-				blockedBanner.title = `Active blocked routes: ${activeBlockedRoutes.map((entry) => entry.value).join(", ")}`;
-				blockedBanner.innerHTML = `<span class="adcheck-blocked-banner-icon" aria-hidden="true">⊘</span><span class="adcheck-blocked-banner-text">${activeBlockedRoutes.length} ${routeLabel} blocked</span>`;
-			} else {
-				blockedBanner.classList.add("is-hidden");
-				blockedBanner.textContent = "";
-				blockedBanner.removeAttribute("title");
+			const bannerKey = activeBlockedCount > 0 ? `visible:${activeBlockedCount}` : "hidden";
+			if (bannerKey !== state.lastBlockedBannerKey) {
+				state.lastBlockedBannerKey = bannerKey;
+				if (activeBlockedCount > 0) {
+					const routeLabel = activeBlockedCount === 1 ? "route" : "routes";
+					blockedBanner.classList.remove("is-hidden");
+					blockedBanner.title = "Route blocking is active in Chrome for this page. Manage rules in the AdCheck popup.";
+					blockedBanner.innerHTML = `<span class="adcheck-blocked-banner-icon" aria-hidden="true">⊘</span><span class="adcheck-blocked-banner-text">${activeBlockedCount} ${routeLabel} blocked</span>`;
+				} else {
+					blockedBanner.classList.add("is-hidden");
+					blockedBanner.textContent = "";
+					blockedBanner.removeAttribute("title");
+				}
 			}
 		}
 		if (badge) {
@@ -1489,6 +1647,7 @@
 		}
 
 		bindResultEvents();
+		restoreResultsFocus(results, savedFocusSelector);
 		state.lastRenderSignature = signature;
 	}
 
@@ -1563,30 +1722,43 @@
 		let actionButtons = "";
 
 		if (isBundleResult(result) && result.matchedUrl) {
-			if (result.matchedUrl.length > 72) {
+			const matchedUrls = result.matchedUrls && result.matchedUrls.length > 0
+				? result.matchedUrls
+				: [result.matchedUrl];
+			const disclosureKey = `disclosure:${result.key}`;
+			const isOpen = state.openDisclosures.has(disclosureKey);
+			if (matchedUrls.length > 1) {
 				expandableBlock = `
-          <details class="adcheck-global-expand">
+          <details class="adcheck-global-expand" data-disclosure-key="${escapeAttribute(disclosureKey)}"${isOpen ? " open" : ""}>
+            <summary class="adcheck-global-expand-btn">Show ${matchedUrls.length} matched URLs</summary>
+            <pre class="adcheck-global-value-full adcheck-value-wrap">${escapeHtml(matchedUrls.join("\n"))}</pre>
+          </details>`;
+			} else if (result.matchedUrl.length > 72) {
+				expandableBlock = `
+          <details class="adcheck-global-expand" data-disclosure-key="${escapeAttribute(disclosureKey)}"${isOpen ? " open" : ""}>
             <summary class="adcheck-global-expand-btn">Show full URL</summary>
             <pre class="adcheck-global-value-full adcheck-value-wrap">${escapeHtml(result.matchedUrl)}</pre>
           </details>`;
 			}
-			actionButtons += renderCopyButton(result.matchedUrl, "Copy URL");
+			actionButtons += renderCopyButton(`bundle-url:${result.key}`, result.matchedUrl, "Copy URL");
 		} else if (isStorageResult(result) && result.status === "pass" && result.valuePreview !== undefined) {
 			if (result.valuePreview.length > 54) {
+				const disclosureKey = `disclosure:${result.key}`;
+				const isOpen = state.openDisclosures.has(disclosureKey);
 				expandableBlock = `
-          <details class="adcheck-global-expand">
+          <details class="adcheck-global-expand" data-disclosure-key="${escapeAttribute(disclosureKey)}"${isOpen ? " open" : ""}>
             <summary class="adcheck-global-expand-btn">Show full value</summary>
             <pre class="adcheck-global-value-full adcheck-value-wrap">${escapeHtml(result.valuePreview)}</pre>
           </details>`;
 			}
 			if (result.valuePreview.length > 0) {
-				actionButtons += renderCopyButton(result.valuePreview, "Copy value");
+				actionButtons += renderCopyButton(`storage-val:${result.key}`, result.valuePreview, "Copy value");
 			}
 		}
 
 		const pathBlock =
 			result.sourceName && result.sourceName !== result.label
-				? `<div class="adcheck-result-path-row"><p class="adcheck-result-path">${escapeHtml(result.sourceName)}</p>${renderCopyButton(result.sourceName, "Copy name", true)}</div>`
+				? `<div class="adcheck-result-path-row"><p class="adcheck-result-path">${escapeHtml(result.sourceName)}</p>${renderCopyButton(`source-name:${result.key}`, result.sourceName, "Copy name", true)}</div>`
 				: "";
 
 		return `
@@ -1666,27 +1838,29 @@
 							summary = firstLine.length > 60 ? firstLine.slice(0, 60) + "…" : firstLine;
 						}
 
+						const disclosureKey = `disclosure:${result.key}`;
+						const isOpen = state.openDisclosures.has(disclosureKey);
 						valueBlock = `
               <div class="adcheck-global-summary">
                 <span class="adcheck-global-summary-label">${escapeHtml(summary)}</span>
               </div>
-              <details class="adcheck-global-expand">
+              <details class="adcheck-global-expand" data-disclosure-key="${escapeAttribute(disclosureKey)}"${isOpen ? " open" : ""}>
                 <summary class="adcheck-global-expand-btn">Show full value</summary>
                 <pre class="adcheck-global-value-full">${escapeHtml(result.rawValue)}</pre>
               </details>`;
 					} else {
 						valueBlock = `<code class="adcheck-code-chip adcheck-global-code">${escapeHtml(result.rawValue)}</code>`;
 					}
-					actionButtons += renderCopyButton(result.rawValue, "Copy value");
+					actionButtons += renderCopyButton(`wg-val:${result.key}`, result.rawValue, "Copy value");
 				}
 
 				const hasCustomLabel = result.label !== result.path;
 				if (!hasCustomLabel) {
-					actionButtons += renderCopyButton(result.path, "Copy path");
+					actionButtons += renderCopyButton(`wg-path:${result.key}`, result.path, "Copy path");
 				}
 
 				const pathBlock = hasCustomLabel
-					? `<div class="adcheck-result-path-row"><p class="adcheck-result-path">${escapeHtml(result.path)}</p>${renderCopyButton(result.path, "Copy path", true)}</div>`
+					? `<div class="adcheck-result-path-row"><p class="adcheck-result-path">${escapeHtml(result.path)}</p>${renderCopyButton(`wg-path:${result.key}`, result.path, "Copy path", true)}</div>`
 					: "";
 
 				const detailText = result.failureMessage
@@ -1815,8 +1989,24 @@
 			});
 		}
 
+		for (const details of Array.from(
+			state.shadowRoot.querySelectorAll<HTMLDetailsElement>("details[data-disclosure-key]"),
+		)) {
+			details.addEventListener("toggle", () => {
+				const key = details.dataset.disclosureKey ?? "";
+				if (!key) {
+					return;
+				}
+				if (details.open) {
+					state.openDisclosures.add(key);
+				} else {
+					state.openDisclosures.delete(key);
+				}
+			});
+		}
+
 		for (const button of Array.from(
-			state.shadowRoot.querySelectorAll<HTMLButtonElement>("[data-copy-value]"),
+			state.shadowRoot.querySelectorAll<HTMLButtonElement>("[data-copy-id]"),
 		)) {
 			button.addEventListener("click", (event: Event) => {
 				event.stopPropagation();
@@ -1844,36 +2034,88 @@
 		}
 	}
 
-	const copyResetTimers = new WeakMap<HTMLButtonElement, number>();
+	function captureResultsFocusSelector(results: HTMLElement | null): string | null {
+		if (!results || !state.shadowRoot) {
+			return null;
+		}
+		const active = state.shadowRoot.activeElement;
+		if (!(active instanceof HTMLElement) || !results.contains(active)) {
+			return null;
+		}
+		if (active.dataset.groupToggle) {
+			return `[data-group-toggle="${cssEscape(active.dataset.groupToggle)}"]`;
+		}
+		if (active.dataset.copyId) {
+			return `[data-copy-id="${cssEscape(active.dataset.copyId)}"]`;
+		}
+		if (active.dataset.domId) {
+			return `[data-dom-id="${cssEscape(active.dataset.domId)}"]`;
+		}
+		if (active.tagName.toLowerCase() === "summary") {
+			const details = active.closest<HTMLDetailsElement>("details[data-disclosure-key]");
+			if (details?.dataset.disclosureKey) {
+				return `details[data-disclosure-key="${cssEscape(details.dataset.disclosureKey)}"] > summary`;
+			}
+		}
+		return null;
+	}
 
-	async function handleCopyClick(button: HTMLButtonElement): Promise<void> {
-		const value = button.dataset.copyValue ?? "";
-		const copied = await copyToClipboard(value);
-		if (!copied) {
+	function restoreResultsFocus(results: HTMLElement | null, selector: string | null): void {
+		if (!results || !selector) {
 			return;
 		}
+		const target = results.querySelector<HTMLElement>(selector);
+		target?.focus({ preventScroll: true });
+	}
 
-		const existingTimer = copyResetTimers.get(button);
+	function applyCopyButtonVisual(button: HTMLButtonElement, feedback: "copied" | "failed" | undefined): void {
+		const isCompact = button.classList.contains("is-compact");
+		const defaultLabel = button.dataset.copyLabel ?? "Copy";
+		button.classList.toggle("is-copied", feedback === "copied");
+		button.classList.toggle("is-copy-failed", feedback === "failed");
+		if (feedback === "copied") {
+			button.innerHTML = isCompact
+				? CHECK_ICON_SVG
+				: `${CHECK_ICON_SVG}<span class="adcheck-copy-btn-text">Copied</span>`;
+			return;
+		}
+		if (feedback === "failed") {
+			button.innerHTML = isCompact
+				? FAIL_ICON_SVG
+				: `${FAIL_ICON_SVG}<span class="adcheck-copy-btn-text">Copy failed</span>`;
+			return;
+		}
+		button.innerHTML = `${COPY_ICON_SVG}${isCompact ? "" : `<span class="adcheck-copy-btn-text">${escapeHtml(defaultLabel)}</span>`}`;
+	}
+
+	async function handleCopyClick(button: HTMLButtonElement): Promise<void> {
+		const copyId = button.dataset.copyId ?? "";
+		const value = copyPayloads.get(copyId);
+		const copied = value !== undefined ? await copyToClipboard(value) : false;
+		const feedback: "copied" | "failed" = copied ? "copied" : "failed";
+
+		const existingTimer = copyResetTimers.get(copyId);
 		if (existingTimer !== undefined) {
 			window.clearTimeout(existingTimer);
 		}
 
-		const originalHtml = button.dataset.originalHtml ?? button.innerHTML;
-		button.dataset.originalHtml = originalHtml;
-		const isCompact = button.classList.contains("is-compact");
-		button.classList.add("is-copied");
-		button.innerHTML = isCompact
-			? CHECK_ICON_SVG
-			: `${CHECK_ICON_SVG}<span class="adcheck-copy-btn-text">Copied</span>`;
+		state.copyFeedback.set(copyId, feedback);
+		const liveButton =
+			(state.shadowRoot?.querySelector<HTMLButtonElement>(`[data-copy-id="${cssEscape(copyId)}"]`)) ??
+			button;
+		applyCopyButtonVisual(liveButton, feedback);
 
 		const timer = window.setTimeout(() => {
-			button.classList.remove("is-copied");
-			if (button.dataset.originalHtml) {
-				button.innerHTML = button.dataset.originalHtml;
+			state.copyFeedback.delete(copyId);
+			copyResetTimers.delete(copyId);
+			const currentButton =
+				state.shadowRoot?.querySelector<HTMLButtonElement>(`[data-copy-id="${cssEscape(copyId)}"]`) ??
+				(liveButton.isConnected ? liveButton : null);
+			if (currentButton) {
+				applyCopyButtonVisual(currentButton, undefined);
 			}
-			copyResetTimers.delete(button);
-		}, 1200);
-		copyResetTimers.set(button, timer);
+		}, 1400);
+		copyResetTimers.set(copyId, timer);
 	}
 
 	async function copyToClipboard(text: string): Promise<boolean> {
@@ -1887,44 +2129,73 @@
 		}
 
 		try {
+			const previousFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
 			const textarea = document.createElement("textarea");
 			textarea.value = text;
 			textarea.setAttribute("readonly", "");
 			textarea.style.position = "fixed";
-			textarea.style.top = "-9999px";
+			textarea.style.left = "0";
+			textarea.style.top = "0";
+			textarea.style.transform = "translateX(-200vw)";
 			textarea.style.opacity = "0";
 			document.body?.appendChild(textarea);
+			textarea.focus({ preventScroll: true });
 			textarea.select();
+			textarea.setSelectionRange(0, text.length);
 			const ok = typeof document.execCommand === "function" && document.execCommand("copy");
 			textarea.remove();
+			previousFocus?.focus?.({ preventScroll: true });
 			return ok;
 		} catch {
 			return false;
 		}
 	}
 
-	function renderCopyButton(value: string, label: string, compact = false): string {
-		const compactClass = compact ? " is-compact" : "";
-		return `<button class="adcheck-copy-btn${compactClass}" type="button" data-copy-value="${escapeAttribute(value)}" aria-label="${escapeAttribute(label)}" title="${escapeAttribute(label)}">${COPY_ICON_SVG}${compact ? "" : `<span class="adcheck-copy-btn-text">${escapeHtml(label)}</span>`}</button>`;
+	function renderCopyButton(copyId: string, value: string, label: string, compact = false): string {
+		copyPayloads.set(copyId, value);
+		const feedback = state.copyFeedback.get(copyId);
+		const classes = [
+			"adcheck-copy-btn",
+			compact ? "is-compact" : "",
+			feedback === "copied" ? "is-copied" : "",
+			feedback === "failed" ? "is-copy-failed" : "",
+		]
+			.filter(Boolean)
+			.join(" ");
+		const content =
+			feedback === "copied"
+				? compact
+					? CHECK_ICON_SVG
+					: `${CHECK_ICON_SVG}<span class="adcheck-copy-btn-text">Copied</span>`
+				: feedback === "failed"
+					? compact
+						? FAIL_ICON_SVG
+						: `${FAIL_ICON_SVG}<span class="adcheck-copy-btn-text">Copy failed</span>`
+					: `${COPY_ICON_SVG}${compact ? "" : `<span class="adcheck-copy-btn-text">${escapeHtml(label)}</span>`}`;
+		return `<button class="${classes}" type="button" data-copy-id="${escapeAttribute(copyId)}" data-copy-label="${escapeAttribute(label)}" aria-label="${escapeAttribute(label)}" title="${escapeAttribute(label)}">${content}</button>`;
 	}
 
 	function renderDuplicateBundleBadge(result: BundleCheckResult): string {
 		if ((result.loadCount ?? 0) > 1) {
 			const count = result.loadCount!;
-			return `<span class="adcheck-duplicate-badge" title="This bundle script was loaded ${count} times on this page — check for duplicate tag installation.">Loaded ${count}×</span>`;
+			return `<span class="adcheck-duplicate-badge" title="The same script URL was loaded ${count} times on this page — check for duplicate tag installation.">Loaded ${count}×</span>`;
 		}
 		if ((result.requestCount ?? 0) > 1) {
 			const count = result.requestCount!;
-			return `<span class="adcheck-duplicate-badge" title="This bundle script was requested ${count} times on this page.">Requested ${count}×</span>`;
+			return `<span class="adcheck-duplicate-badge" title="The same script URL was requested ${count} times on this page.">Requested ${count}×</span>`;
+		}
+		if ((result.duplicateUrlCount ?? 0) > 1) {
+			const count = result.duplicateUrlCount!;
+			return `<span class="adcheck-multi-url-badge" title="${count} different script URLs matched this pattern. Expand to inspect all URLs.">${count} URLs matched</span>`;
 		}
 		return "";
 	}
 
-	function getActiveBlockedRoutes(settings: Settings): AdCheckShared.BlockedRouteEntry[] {
-		if (!settings.enabled || !settings.blockedRoutesEnabled || shouldIgnoreCurrentPage(settings)) {
-			return [];
+	function getActiveBlockedRouteCount(): number {
+		if (!state.settings.enabled || !state.settings.blockedRoutesEnabled || shouldIgnoreCurrentPage(state.settings)) {
+			return 0;
 		}
-		return settings.blockedRoutes.filter((entry) => entry.enabled && entry.value.trim().length > 0);
+		return state.installedBlockedRoutesCount;
 	}
 
 	function handleInfoTooltipEvent(event: Event): void {

@@ -706,6 +706,19 @@ p {
     cursor: default;
 }
 
+.adcheck-multi-url-badge {
+    flex-shrink: 0;
+    padding: 1px 6px;
+    border-radius: 999px;
+    border: 1px solid var(--adcheck-subtle-border);
+    background: var(--adcheck-subtle-bg);
+    color: var(--adcheck-ink-soft);
+    font-size: 9px;
+    font-weight: 700;
+    letter-spacing: 0.03em;
+    cursor: default;
+}
+
 .adcheck-attr-chip-group {
     display: inline-flex;
     align-items: center;
@@ -761,6 +774,12 @@ p {
     background: var(--adcheck-success-soft);
     border-color: var(--adcheck-row-pass-border);
     color: var(--adcheck-success);
+}
+
+.adcheck-copy-btn.is-copy-failed {
+    background: var(--adcheck-danger-soft);
+    border-color: var(--adcheck-row-fail-border);
+    color: var(--adcheck-danger);
 }
 
 .adcheck-copy-icon {

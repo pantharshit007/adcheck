@@ -32,9 +32,9 @@ function fixture(kind = 'background') {
   const warnings = [];
   const context = vm.createContext({chrome, console: {...console, warn: (...args) => warnings.push(args)}, URL, queueMicrotask(fn) {microtasks.push(fn);}, navigator: {userAgent: 'Chrome/140'}, self: {importScripts() {}}, setTimeout(fn) {timers.set(++timerId, fn); return timerId;}, clearTimeout(id) {timers.delete(id);}, window: {__ADCHECK_BOOTSTRAPPED__: true, location: {hostname: 'publisher.test', href: 'https://publisher.test/'}}, document: {cookie: '', getElementById: () => null, querySelector: selector => {if(selector === '[') throw Error('Invalid selector');return null;}, querySelectorAll: () => []}});
   evaluate(context, 'src/shared/defaults.ts');
-  if (kind === 'background') evaluate(context, 'src/background.ts', 'settingsCache, getTabState, pendingRequests, syncBlockedRouteRules, ensureSettings, unready: () => {trackingReady = false;}, ready: () => {trackingReady = true; for (const event of earlyEvents.splice(0)) event();}, getStatus: () => blockingStatus, earlyEventCount: () => earlyEvents.length');
+  if (kind === 'background') evaluate(context, 'src/background.ts', 'settingsCache, getTabState, pendingRequests, syncBlockedRouteRules, ensureSettings, getInstalledBlockedCountForTab, unready: () => {trackingReady = false;}, ready: () => {trackingReady = true; for (const event of earlyEvents.splice(0)) event();}, getStatus: () => blockingStatus, earlyEventCount: () => earlyEvents.length');
   else if (kind === 'popup') evaluate(context, 'src/popup.ts', 'parseBackup');
-  else evaluate(context, 'src/content.ts', 'state, buildSnapshot, buildBundleResults, buildWindowGlobalResults, runChecks, applySettings, executeOverrideScriptsInOrder, teardownSiteOverride, tryApplySiteOverride, getActiveBlockedRoutes, renderGroup, renderResult, renderWindowGlobalsGroup, renderDuplicateBundleBadge');
+  else evaluate(context, 'src/content.ts', 'state, copyPayloads, buildSnapshot, buildBundleResults, buildWindowGlobalResults, runChecks, applySettings, executeOverrideScriptsInOrder, teardownSiteOverride, tryApplySiteOverride, getActiveBlockedRouteCount, renderGroup, renderResult, renderWindowGlobalsGroup, renderDuplicateBundleBadge, copyToClipboard');
   if (kind === "background") context.api.ready();
   return {context, chrome, warnings, listeners, microtasks, api: context.api, shared: context.AdCheckShared, timers, rules: () => rules, writes: () => writes, notifications: () => notifications, sentMessages};
 }
@@ -350,7 +350,7 @@ test('tab closure queues removal after an in-flight storage write', async () => 
   assert.deepEqual(stored,{}); assert.equal(f.api.pendingRequests.size,0);
 });
 
-test('duplicate bundle loads surface Loaded N× and Requested N× badges', () => {
+test('duplicate bundle loads reconcile timing + history, distinguish distinct URLs, and handle 404/opaque timing', () => {
   const f = fixture('content');
   f.api.state.settings.bundles = ['script.js'];
   f.api.state.networkState.history = [
@@ -370,25 +370,95 @@ test('duplicate bundle loads surface Loaded N× and Requested N× badges', () =>
   assert.equal(dupMixed.loadCount, 1);
   assert.equal(dupMixed.requestCount, 2);
   assert.match(f.api.renderResult(dupMixed), /Requested 2×/);
+
+  // Two distinct URLs matching a loose pattern should not accuse duplicate installation
+  f.api.state.settings.bundles = ['prebid'];
+  f.api.state.networkState.history = [
+    {...request(1, {url: 'https://cdn.test/prebid-core.js'}), resourceType: 'script', status: 'completed', statusCode: 200, loadTimeMs: 10},
+    {...request(2, {url: 'https://cdn.test/prebid-adapter.js'}), resourceType: 'script', status: 'completed', statusCode: 200, loadTimeMs: 15}
+  ];
+  const [distinctUrls] = f.api.buildBundleResults();
+  assert.equal(distinctUrls.loadCount, 1);
+  assert.equal(distinctUrls.duplicateUrlCount, 2);
+  const distinctHtml = f.api.renderResult(distinctUrls);
+  assert.match(distinctHtml, /2 URLs matched/);
+  assert.doesNotMatch(distinctHtml, /Loaded 2×/);
+  assert.match(distinctHtml, /Show 2 matched URLs/);
+
+  // Timing spanning before tracking + tracked request reconciles without double-counting
+  f.api.state.settings.bundles = ['script.js'];
+  f.context.performance = {
+    getEntriesByType: () => [
+      {initiatorType: 'script', name: 'https://cdn.test/script.js?v=1', responseStatus: 200, duration: 11},
+      {initiatorType: 'script', name: 'https://cdn.test/script.js?v=2', responseStatus: 200, duration: 14}
+    ]
+  };
+  f.api.state.networkState.history = [
+    {...request(3, {url: 'https://cdn.test/script.js'}), resourceType: 'script', status: 'completed', statusCode: 200, loadTimeMs: 14}
+  ];
+  const [reconciled] = f.api.buildBundleResults();
+  assert.equal(reconciled.loadCount, 2);
+  assert.equal(reconciled.requestCount, 2);
+
+  // Resource Timing with 404 followed by 200 + 200 should pass (not fail with Loaded 2×)
+  f.api.state.networkState.history = [];
+  f.context.performance = {
+    getEntriesByType: () => [
+      {initiatorType: 'script', name: 'https://cdn.test/script.js', responseStatus: 404, duration: 5},
+      {initiatorType: 'script', name: 'https://cdn.test/script.js', responseStatus: 200, duration: 12},
+      {initiatorType: 'script', name: 'https://cdn.test/script.js', responseStatus: 200, duration: 15}
+    ]
+  };
+  const [perfMixed] = f.api.buildBundleResults();
+  assert.equal(perfMixed.status, 'pass');
+  assert.equal(perfMixed.loadCount, 2);
+  assert.equal(perfMixed.requestCount, 3);
+
+  // Opaque Resource Timing (responseStatus === 0) counts toward requestCount, not confirmed Loaded N×
+  f.context.performance = {
+    getEntriesByType: () => [
+      {initiatorType: 'script', name: 'https://cdn.test/script.js', responseStatus: 0, duration: 10},
+      {initiatorType: 'script', name: 'https://cdn.test/script.js', responseStatus: 0, duration: 12}
+    ]
+  };
+  const [perfOpaque] = f.api.buildBundleResults();
+  assert.equal(perfOpaque.status, 'pass');
+  assert.equal(perfOpaque.loadCount, 0);
+  assert.equal(perfOpaque.requestCount, 2);
+  assert.match(f.api.renderResult(perfOpaque), /Requested 2×/);
 });
 
-test('active blocked routes helper respects enabled, master toggle, rule checkboxes, and ignored domains', () => {
-  const f = fixture('content');
-  const base = {
-    ...f.shared.cloneDefaultSettings(),
+test('installed blocked routes count excludes rejected regex rules and ignored tabs', async () => {
+  const b = fixture('background');
+  Object.assign(b.api.settingsCache.current, {
     enabled: true,
     blockedRoutesEnabled: true,
-    blockedRoutes: [{value: 'ads.js', enabled: true}, {value: 'pixel.js', enabled: false}, {value: '/track/i', enabled: true}]
-  };
-  assert.equal(f.api.getActiveBlockedRoutes(base).length, 2);
-  assert.equal(f.api.getActiveBlockedRoutes({...base, blockedRoutesEnabled: false}).length, 0);
-  assert.equal(f.api.getActiveBlockedRoutes({...base, enabled: false}).length, 0);
-  assert.equal(f.api.getActiveBlockedRoutes({...base, ignoredDomains: ['publisher.test']}).length, 0);
+    blockedRoutes: [{value: '/ads/g', enabled: true}, {value: 'ads.js', enabled: true}]
+  });
+  await b.api.syncBlockedRouteRules();
+  assert.equal(b.api.getInstalledBlockedCountForTab(1), 1);
+
+  b.api.settingsCache.current.blockedRoutes = [{value: '/ads/g', enabled: true}];
+  await b.api.syncBlockedRouteRules();
+  assert.equal(b.api.getInstalledBlockedCountForTab(1), 0);
+
+  b.api.settingsCache.current.blockedRoutes = [{value: 'ads.js', enabled: true}];
+  b.api.settingsCache.current.ignoredDomains = ['publisher.test'];
+  await b.api.syncBlockedRouteRules();
+  assert.equal(b.api.getInstalledBlockedCountForTab(1), 0);
+
+  const c = fixture('content');
+  c.api.state.settings.enabled = true;
+  c.api.state.settings.blockedRoutesEnabled = true;
+  c.api.state.installedBlockedRoutesCount = 2;
+  assert.equal(c.api.getActiveBlockedRouteCount(), 2);
+  c.api.state.settings.blockedRoutesEnabled = false;
+  assert.equal(c.api.getActiveBlockedRouteCount(), 0);
 });
 
-test('expandable values, copy buttons, failed-only filter, and collapsible groups render properly', () => {
+test('expandable values preserve open state, exact copy payloads, failed-only filter, and collapsible groups', () => {
   const f = fixture('content');
-  const longCookie = 'x'.repeat(80);
+  const longCookie = 'line1\r\n' + 'x'.repeat(80);
   const longUrl = 'https://cdn.example.com/very/long/path/to/ad-delivery-bundle/version/2026/script.js';
   const cookiePass = {
     key: 'cookie:uid', label: 'User ID', sourceName: 'uid', status: 'pass',
@@ -402,17 +472,22 @@ test('expandable values, copy buttons, failed-only filter, and collapsible group
   };
   const bundlePass = {
     key: 'bundle:script.js', label: 'script.js', status: 'pass',
-    explanation: 'bundle', detail: 'Loaded', matchedUrl: longUrl, loadTimeMs: 10, loadCount: 1, requestCount: 1
+    explanation: 'bundle', detail: 'Loaded', matchedUrl: longUrl, matchedUrls: [longUrl], loadTimeMs: 10, loadCount: 1, requestCount: 1
   };
 
+  f.api.state.openDisclosures.add('disclosure:cookie:uid');
   const cookieHtml = f.api.renderResult(cookiePass);
   assert.match(cookieHtml, /Show full value/);
-  assert.match(cookieHtml, /data-copy-value="x{80}"/);
-  assert.match(cookieHtml, /data-copy-value="uid"/);
+  assert.match(cookieHtml, /data-disclosure-key="disclosure:cookie:uid" open/);
+  assert.match(cookieHtml, /data-copy-id="storage-val:cookie:uid"/);
+  // Payload stored in JS Map preserves embedded \r\n without HTML attribute normalization
+  assert.equal(f.api.copyPayloads.get('storage-val:cookie:uid'), longCookie);
+  assert.equal(f.api.copyPayloads.get('source-name:cookie:uid'), 'uid');
 
   const bundleHtml = f.api.renderResult(bundlePass);
   assert.match(bundleHtml, /Show full URL/);
   assert.match(bundleHtml, /Copy URL/);
+  assert.equal(f.api.copyPayloads.get('bundle-url:bundle:script.js'), longUrl);
 
   // Filter to failed only
   f.api.state.filterMode = 'failed';
