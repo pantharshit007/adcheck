@@ -2489,7 +2489,10 @@
 		}, 2000);
 	}
 
+	let collapsedPersistGeneration = 0;
 	async function persistCollapsedState(nextCollapsed: boolean): Promise<void> {
+		const generation = ++collapsedPersistGeneration;
+		const previousCollapsed = state.settings.widgetCollapsed;
 		const merged = {
 			...state.settings,
 			widgetCollapsed: nextCollapsed,
@@ -2502,11 +2505,18 @@
 				[AdCheckShared.STORAGE_KEY]: merged,
 			});
 		} catch (error: unknown) {
+			if (generation === collapsedPersistGeneration) {
+				state.settings = {
+					...state.settings,
+					widgetCollapsed: previousCollapsed,
+				};
+				renderWidget();
+			}
 			if (isExtensionContextInvalidatedError(error)) {
 				return;
 			}
 
-			throw error;
+			console.warn("AdCheck could not save widget collapsed state:", error);
 		}
 	}
 

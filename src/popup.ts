@@ -1518,7 +1518,6 @@
       if (popupState.currentSettings) popupState.currentSettings.blockedRoutesEnabled = enabled;
       popupState.savedSettings.blockedRoutesEnabled = enabled;
       popupState.savedSettingsSnapshot = serializeSettings(popupState.savedSettings);
-      updateUnsavedChangesIndicator();
       await refreshBlockingStatus();
       showStatus(enabled ? "Route blocking turned on." : "Route blocking turned off. Nothing is blocked.");
     } catch (error: unknown) {
@@ -1526,6 +1525,7 @@
       showStatus(isExtensionContextInvalidatedError(error) ? "Extension reloaded. Reopen the popup." : "Could not change route blocking. Try again.");
     } finally {
       toggle.disabled = false;
+      updateUnsavedChangesIndicator();
     }
   }
 
@@ -1675,6 +1675,8 @@
 	}
 
 	function renderWindowGlobalRowContent(entry: AdCheckShared.WindowGlobalEntry, bundleOptions: string[]): string {
+		const hasMissingAwaitBundle =
+			Boolean(entry.awaitBundle) && !bundleOptions.includes(entry.awaitBundle);
 		return `
       <input
         class="adcheck-entry-input adcheck-wg-path"
@@ -1688,6 +1690,7 @@
       <div class="adcheck-wg-select-wrapper">
         <select class="adcheck-wg-select" data-wg-bundle aria-label="When to read">
           <option value="">Immediately</option>
+          ${hasMissingAwaitBundle ? `<option value="${escapeHtml(entry.awaitBundle)}" selected>After ${escapeHtml(entry.awaitBundle)} (missing)</option>` : ""}
           ${bundleOptions
 						.map((bundle) => `<option value="${escapeHtml(bundle)}"${entry.awaitBundle === bundle ? " selected" : ""}>After ${escapeHtml(bundle)}</option>`)
 						.join("")}
