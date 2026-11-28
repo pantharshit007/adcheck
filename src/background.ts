@@ -409,7 +409,6 @@
   function syncBlockedRouteRules(): Promise<void> {
     blockingSync = blockingSync.catch(() => {}).then(installBlockedRules);
     return blockingSync.catch(error => {
-      installedBlockedRuleCount = 0;
       blockingStatus = settingsCache.current.blockedRoutes.map(entry => ({value: entry.value, state: "saved", message: `Could not synchronize with Chrome: ${String(error)}`}));
     });
   }
@@ -469,8 +468,9 @@
       installedBlockedRuleCount = rules.length;
       excludedBlockedTabIds = new Set(ignoredTabIds);
     } catch (error) {
-      installedBlockedRuleCount = 0;
-      excludedBlockedTabIds = new Set(ignoredTabIds);
+      const retainedRules = existing.filter(rule => rule.id >= BLOCKED_ROUTE_RULE_ID_BASE);
+      installedBlockedRuleCount = retainedRules.length;
+      excludedBlockedTabIds = new Set(retainedRules.flatMap(rule => rule.condition.excludedTabIds ?? []));
       blockingStatus = statuses.map(status => status.state === "installed" ? {...status, state: "saved", message: `Installation failed: ${String(error)}`} : status);
     }
     void notifyBlockedRoutesUpdated(tabs);

@@ -34,7 +34,7 @@ function fixture(kind = 'background') {
   evaluate(context, 'src/shared/defaults.ts');
   if (kind === 'background') evaluate(context, 'src/background.ts', 'settingsCache, getTabState, pendingRequests, syncBlockedRouteRules, ensureSettings, getInstalledBlockedCountForTab, unready: () => {trackingReady = false;}, ready: () => {trackingReady = true; for (const event of earlyEvents.splice(0)) event();}, getStatus: () => blockingStatus, earlyEventCount: () => earlyEvents.length');
   else if (kind === 'popup') evaluate(context, 'src/popup.ts', 'parseBackup');
-  else evaluate(context, 'src/content.ts', 'state, copyPayloads, buildSnapshot, buildBundleResults, buildWindowGlobalResults, runChecks, applySettings, executeOverrideScriptsInOrder, teardownSiteOverride, tryApplySiteOverride, getActiveBlockedRouteCount, renderGroup, renderResult, renderWindowGlobalsGroup, renderDuplicateBundleBadge, copyToClipboard');
+  else evaluate(context, 'src/content.ts', 'state, copyPayloads, buildSnapshot, buildBundleResults, buildWindowGlobalResults, runChecks, applySettings, persistCollapsedState, executeOverrideScriptsInOrder, teardownSiteOverride, tryApplySiteOverride, getActiveBlockedRouteCount, renderGroup, renderResult, renderWindowGlobalsGroup, renderDuplicateBundleBadge, copyToClipboard');
   if (kind === "background") context.api.ready();
   return {context, chrome, warnings, listeners, microtasks, api: context.api, shared: context.AdCheckShared, timers, rules: () => rules, writes: () => writes, notifications: () => notifications, sentMessages};
 }
@@ -426,9 +426,39 @@ test('duplicate bundle loads reconcile timing + history, distinguish distinct UR
   assert.equal(perfOpaque.loadCount, 0);
   assert.equal(perfOpaque.requestCount, 2);
   assert.match(f.api.renderResult(perfOpaque), /Requested 2×/);
+
+  // History 404 paired with timing [404, 200] keeps the 200 as extra
+  f.api.state.networkState.history = [
+    {...request(1, {url: 'https://cdn.test/script.js'}), resourceType: 'script', status: 'completed', statusCode: 404, loadTimeMs: 5}
+  ];
+  f.context.performance = {
+    getEntriesByType: () => [
+      {initiatorType: 'script', name: 'https://cdn.test/script.js', responseStatus: 404, duration: 5},
+      {initiatorType: 'script', name: 'https://cdn.test/script.js', responseStatus: 200, duration: 12}
+    ]
+  };
+  const [paired404] = f.api.buildBundleResults();
+  assert.equal(paired404.status, 'pass');
+  assert.equal(paired404.loadCount, 1);
+  assert.equal(paired404.requestCount, 2);
+
+  // Earlier timing 200 is not dropped by a later in-flight request for the same URL
+  f.api.state.networkState.history = [];
+  f.api.state.networkState.activeRequests = [
+    {requestId: 'inflight', resourceType: 'script', url: 'https://cdn.test/script.js', startedAt: 200}
+  ];
+  f.context.performance = {
+    getEntriesByType: () => [
+      {initiatorType: 'script', name: 'https://cdn.test/script.js', responseStatus: 200, duration: 10}
+    ]
+  };
+  const [timingWithActive] = f.api.buildBundleResults();
+  assert.equal(timingWithActive.status, 'pass');
+  assert.equal(timingWithActive.loadCount, 1);
+  assert.equal(timingWithActive.requestCount, 2);
 });
 
-test('installed blocked routes count excludes rejected regex rules and ignored tabs', async () => {
+test('installed blocked routes count excludes rejected regex rules, ignores tabs, and retains count on update failure', async () => {
   const b = fixture('background');
   Object.assign(b.api.settingsCache.current, {
     enabled: true,
@@ -437,6 +467,14 @@ test('installed blocked routes count excludes rejected regex rules and ignored t
   });
   await b.api.syncBlockedRouteRules();
   assert.equal(b.api.getInstalledBlockedCountForTab(1), 1);
+
+  // If a subsequent updateSessionRules call rejects, Chrome retains the existing 1 rule
+  const origUpdate = b.chrome.declarativeNetRequest.updateSessionRules;
+  b.chrome.declarativeNetRequest.updateSessionRules = async () => { throw Error('DNR busy'); };
+  b.api.settingsCache.current.blockedRoutes = [{value: 'ads.js', enabled: true}, {value: 'pixel.js', enabled: true}];
+  await b.api.syncBlockedRouteRules();
+  assert.equal(b.api.getInstalledBlockedCountForTab(1), 1);
+  b.chrome.declarativeNetRequest.updateSessionRules = origUpdate;
 
   b.api.settingsCache.current.blockedRoutes = [{value: '/ads/g', enabled: true}];
   await b.api.syncBlockedRouteRules();
@@ -454,6 +492,22 @@ test('installed blocked routes count excludes rejected regex rules and ignored t
   assert.equal(c.api.getActiveBlockedRouteCount(), 2);
   c.api.state.settings.blockedRoutesEnabled = false;
   assert.equal(c.api.getActiveBlockedRouteCount(), 0);
+});
+
+test('two consecutive failed widget toggles roll back to the last persisted collapsed state', async () => {
+  const f = fixture('content');
+  f.api.state.settings.widgetCollapsed = false;
+  const rejectors = [];
+  f.chrome.storage.sync.set = () => new Promise((_, reject) => { rejectors.push(reject); });
+
+  const first = f.api.persistCollapsedState(true);
+  const second = f.api.persistCollapsedState(false);
+  assert.equal(f.api.state.settings.widgetCollapsed, false);
+
+  rejectors[0](Error('sync quota'));
+  rejectors[1](Error('sync quota'));
+  await Promise.all([first, second]);
+  assert.equal(f.api.state.settings.widgetCollapsed, false);
 });
 
 test('expandable values preserve open state, exact copy payloads, failed-only filter, and collapsible groups', () => {

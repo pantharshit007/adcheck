@@ -1314,9 +1314,6 @@
 
 		importExportEditor.classList.toggle("is-hidden", !isVisible);
 		toggleImportEditorButton.textContent = isVisible ? "Hide editor" : "Show editor";
-		if (!isVisible) {
-			popupState.importDraftDirty = false;
-		}
 
 		if (isVisible && focusEditor) {
 			importExportInput?.focus();

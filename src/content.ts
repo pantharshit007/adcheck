@@ -655,6 +655,8 @@
 	}
 
 	async function applySettings(nextSettings: Settings): Promise<void> {
+		lastPersistedGeneration = ++collapsedPersistGeneration;
+		lastPersistedCollapsed = nextSettings.widgetCollapsed;
 		state.settings = nextSettings;
 		await updateWidgetForCurrentPage();
 	}
@@ -885,37 +887,55 @@
       const matchingErrorEntries = matchingHistory.filter(entry => entry.status === "error" || (entry.statusCode ?? 0) >= 400);
       const matchingActiveEntries = state.networkState.activeRequests.filter(matches);
 
-      // Reconcile Resource Timing with tracked network requests so scripts loaded
-      // before AdCheck started tracking are still counted without double-counting
-      // requests that already appear in networkState.
-      const trackedCountsByUrl = new Map<string, number>();
-      for (const entry of [...matchingHistory, ...matchingActiveEntries]) {
+      // Reconcile Resource Timing with finished tracked network requests so scripts
+      // loaded before AdCheck started tracking are still counted without double-counting.
+      // Resource Timing only records finished responses, so in-flight requests are never
+      // subtracted from timing entries, and entries are matched by URL and status bucket.
+      const historyBucketsByUrl = new Map<string, { pass: number; fail: number }>();
+      for (const entry of matchingHistory) {
         const redacted = AdCheckShared.redactRequestUrl(entry.url) || entry.url;
-        if (redacted) {
-          trackedCountsByUrl.set(redacted, (trackedCountsByUrl.get(redacted) ?? 0) + 1);
+        if (!redacted) continue;
+        const bucket = historyBucketsByUrl.get(redacted) ?? { pass: 0, fail: 0 };
+        if (entry.status === "completed" && entry.statusCode !== undefined && entry.statusCode >= 200 && entry.statusCode < 400) {
+          bucket.pass++;
+        } else if (entry.status === "completed" && (entry.statusCode ?? 0) >= 400) {
+          bucket.fail++;
         }
+        historyBucketsByUrl.set(redacted, bucket);
       }
       const matchingPerfEntries = performanceEntries.filter(entry =>
         entry.initiatorType === "script" && AdCheckShared.matchesBundle(bundleName, entry.name, "script"));
-      const perfByUrl = new Map<string, PerformanceResourceTiming[]>();
-      for (const entry of matchingPerfEntries) {
-        const redacted = AdCheckShared.redactRequestUrl(entry.name) || entry.name;
-        const list = perfByUrl.get(redacted) ?? [];
-        list.push(entry);
-        perfByUrl.set(redacted, list);
-      }
       const extraPerfEntries: { entry: PerformanceResourceTiming; url: string; statusCode: number; loadTimeMs: number }[] = [];
-      for (const [url, list] of perfByUrl) {
-        const trackedCount = trackedCountsByUrl.get(url) ?? 0;
-        const extraCount = Math.max(0, list.length - trackedCount);
-        for (const entry of list.slice(0, extraCount)) {
-          extraPerfEntries.push({
-            entry,
-            url,
-            statusCode: entry.responseStatus ?? 0,
-            loadTimeMs: Math.round(entry.duration),
-          });
+      for (const entry of matchingPerfEntries) {
+        const url = AdCheckShared.redactRequestUrl(entry.name) || entry.name;
+        const statusCode = entry.responseStatus ?? 0;
+        const bucket = historyBucketsByUrl.get(url);
+        if (statusCode >= 200 && statusCode < 400) {
+          if (bucket && bucket.pass > 0) {
+            bucket.pass--;
+            continue;
+          }
+        } else if (statusCode >= 400) {
+          if (bucket && bucket.fail > 0) {
+            bucket.fail--;
+            continue;
+          }
+        } else if (bucket) {
+          if (bucket.pass > 0) {
+            bucket.pass--;
+            continue;
+          }
+          if (bucket.fail > 0) {
+            bucket.fail--;
+            continue;
+          }
         }
+        extraPerfEntries.push({
+          entry,
+          url,
+          statusCode,
+          loadTimeMs: Math.round(entry.duration),
+        });
       }
 
       const extraPerfConfirmedPass = extraPerfEntries.filter(item => item.statusCode >= 200 && item.statusCode < 400);
@@ -2128,9 +2148,18 @@
 			// Fall back to execCommand when Clipboard API is restricted.
 		}
 
+		const previousFocus =
+			(state.shadowRoot?.activeElement instanceof HTMLElement ? state.shadowRoot.activeElement : null) ??
+			(document.activeElement instanceof HTMLElement ? document.activeElement : null);
+		let textarea: HTMLTextAreaElement | null = null;
+		const copyHandler = (event: ClipboardEvent) => {
+			if (event.clipboardData) {
+				event.clipboardData.setData("text/plain", text);
+				event.preventDefault();
+			}
+		};
 		try {
-			const previousFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
-			const textarea = document.createElement("textarea");
+			textarea = document.createElement("textarea");
 			textarea.value = text;
 			textarea.setAttribute("readonly", "");
 			textarea.style.position = "fixed";
@@ -2141,13 +2170,15 @@
 			document.body?.appendChild(textarea);
 			textarea.focus({ preventScroll: true });
 			textarea.select();
-			textarea.setSelectionRange(0, text.length);
-			const ok = typeof document.execCommand === "function" && document.execCommand("copy");
-			textarea.remove();
-			previousFocus?.focus?.({ preventScroll: true });
-			return ok;
+			textarea.setSelectionRange(0, textarea.value.length);
+			document.addEventListener("copy", copyHandler, true);
+			return typeof document.execCommand === "function" && document.execCommand("copy");
 		} catch {
 			return false;
+		} finally {
+			document.removeEventListener("copy", copyHandler, true);
+			textarea?.remove();
+			previousFocus?.focus?.({ preventScroll: true });
 		}
 	}
 
@@ -2490,9 +2521,10 @@
 	}
 
 	let collapsedPersistGeneration = 0;
+	let lastPersistedGeneration = 0;
+	let lastPersistedCollapsed = state.settings.widgetCollapsed;
 	async function persistCollapsedState(nextCollapsed: boolean): Promise<void> {
 		const generation = ++collapsedPersistGeneration;
-		const previousCollapsed = state.settings.widgetCollapsed;
 		const merged = {
 			...state.settings,
 			widgetCollapsed: nextCollapsed,
@@ -2504,11 +2536,15 @@
 			await chrome.storage.sync.set({
 				[AdCheckShared.STORAGE_KEY]: merged,
 			});
+			if (generation >= lastPersistedGeneration) {
+				lastPersistedGeneration = generation;
+				lastPersistedCollapsed = nextCollapsed;
+			}
 		} catch (error: unknown) {
 			if (generation === collapsedPersistGeneration) {
 				state.settings = {
 					...state.settings,
-					widgetCollapsed: previousCollapsed,
+					widgetCollapsed: lastPersistedCollapsed,
 				};
 				renderWidget();
 			}
