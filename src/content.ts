@@ -44,6 +44,10 @@
 	const PICKER_OVERLAY_ID = "adcheck-picker-overlay";
 	const PICKER_LABEL_ID = "adcheck-picker-label";
 	const APPLIED_OVERRIDE_ATTRIBUTE = "data-adcheck-site-override";
+	const COPY_ICON_SVG =
+		'<svg class="adcheck-copy-icon" viewBox="0 0 16 16" width="11" height="11" fill="none" aria-hidden="true"><rect x="5" y="5" width="8" height="9" rx="1.5" stroke="currentColor" stroke-width="1.5"/><path d="M3.5 10.5H3A1.5 1.5 0 0 1 1.5 9V3A1.5 1.5 0 0 1 3 1.5h6A1.5 1.5 0 0 1 10.5 3v.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>';
+	const CHECK_ICON_SVG =
+		'<svg class="adcheck-copy-icon" viewBox="0 0 16 16" width="11" height="11" fill="none" aria-hidden="true"><path d="M3 8.5L6.5 12L13 4.5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>';
 	const HELP_COPY = {
 		bundles: "Checks whether the ad script made a network request on this page.",
 		classNames: "Looks through the page for elements using this CSS class name.",
@@ -79,6 +83,8 @@
 		infoTooltipTarget: HTMLButtonElement | null;
 		infoTooltipRaf: number | null;
 		infoTooltipHideTimeout: number | null;
+		filterMode: "all" | "failed";
+		collapsedGroups: Set<string>;
 	} = {
 		settings: AdCheckShared.cloneDefaultSettings(),
 		snapshot: createEmptySnapshot(),
@@ -104,6 +110,8 @@
 		infoTooltipTarget: null,
 		infoTooltipRaf: null,
 		infoTooltipHideTimeout: null,
+		filterMode: "all",
+		collapsedGroups: new Set<string>(),
 	};
 
 	if (!pageWindow.__ADCHECK_BOOTSTRAPPED__) {
@@ -136,6 +144,12 @@
 
 			if (message.type === "CANCEL_SITE_PICKER") {
 				stopSitePicker();
+			}
+
+			if (message.type === "TOGGLE_WIDGET") {
+				if (state.settings.enabled && !shouldIgnoreCurrentPage(state.settings)) {
+					void persistCollapsedState(!state.settings.widgetCollapsed);
+				}
 			}
 
 			return undefined;
@@ -816,13 +830,17 @@
       const matches = (entry: AdCheckShared.ActiveNetworkRequest) => entry.resourceType === "script" &&
         (entry.matchedChecks?.includes(bundleName) || AdCheckShared.matchesBundle(bundleName, entry.url, entry.resourceType));
       const matchingHistory = state.networkState.history.filter(matches);
-      const matchingCompleted = matchingHistory.find(entry => entry.status === "completed" && entry.statusCode !== undefined && entry.statusCode >= 200 && entry.statusCode < 400);
+      const matchingCompletedEntries = matchingHistory.filter(entry => entry.status === "completed" && entry.statusCode !== undefined && entry.statusCode >= 200 && entry.statusCode < 400);
+      const matchingCompleted = matchingCompletedEntries[0];
       const matchingError = matchingHistory.find(entry => entry.status === "error" || (entry.statusCode ?? 0) >= 400);
-      const matchingActive = state.networkState.activeRequests.find(matches);
+      const matchingActiveEntries = state.networkState.activeRequests.filter(matches);
+      const matchingActive = matchingActiveEntries[0];
       // Scripts the page loaded before AdCheck started tracking this tab (for example
       // after an extension reload) are only visible through Resource Timing.
-      const matchingPerformance = matchingHistory.length || matchingActive ? undefined : performanceEntries.find(entry =>
+      const matchingPerformanceEntries = matchingHistory.length || matchingActiveEntries.length ? [] : performanceEntries.filter(entry =>
         entry.initiatorType === "script" && AdCheckShared.matchesBundle(bundleName, entry.name, "script"));
+      const matchingPerformance = matchingPerformanceEntries[0];
+      const totalNetworkRequests = matchingHistory.length + matchingActiveEntries.length;
 
 			if (matchingCompleted) {
 				return {
@@ -833,6 +851,8 @@
 					detail: `Loaded in ${matchingCompleted.loadTimeMs ?? "?"} ms (HTTP ${matchingCompleted.statusCode}) from ${truncate(matchingCompleted.url, 72)}.`,
 					matchedUrl: matchingCompleted.url,
 					loadTimeMs: matchingCompleted.loadTimeMs,
+					loadCount: matchingCompletedEntries.length,
+					requestCount: totalNetworkRequests,
 				};
 			}
 
@@ -843,6 +863,8 @@
 					status: "pending",
 					explanation: HELP_COPY.bundles,
 					detail: "We can see the script request in flight and are waiting for it to finish.",
+					matchedUrl: matchingActive.url || undefined,
+					requestCount: totalNetworkRequests,
 				};
 			}
 
@@ -854,6 +876,9 @@
 					explanation: HELP_COPY.bundles,
 					detail: `Request failed${matchingError.statusCode ? ` with HTTP ${matchingError.statusCode}` : ""}${matchingError.error ? ` (${matchingError.error})` : ""} after ${matchingError.loadTimeMs ?? "?"} ms: ${truncate(matchingError.url, 72)}.`,
 					failureMessage: "Bundle request failed before the script finished loading.",
+					matchedUrl: matchingError.url || undefined,
+					loadCount: 0,
+					requestCount: totalNetworkRequests,
 				};
 			}
 
@@ -861,6 +886,7 @@
 				const statusCode = matchingPerformance.responseStatus ?? 0;
 				const url = AdCheckShared.redactRequestUrl(matchingPerformance.name) || matchingPerformance.name;
 				const loadTimeMs = Math.round(matchingPerformance.duration);
+				const perfSucceeded = matchingPerformanceEntries.filter(entry => (entry.responseStatus ?? 0) < 400);
 				if (statusCode >= 400) {
 					return {
 						key: `bundle:${bundleName}`,
@@ -869,6 +895,9 @@
 						explanation: HELP_COPY.bundles,
 						detail: `Request failed with HTTP ${statusCode} after ${loadTimeMs} ms: ${truncate(url, 72)}.`,
 						failureMessage: "Bundle request failed before the script finished loading.",
+						matchedUrl: url,
+						loadCount: perfSucceeded.length,
+						requestCount: matchingPerformanceEntries.length,
 					};
 				}
 				return {
@@ -879,6 +908,8 @@
 					detail: `Loaded in ${loadTimeMs} ms${statusCode ? ` (HTTP ${statusCode})` : ""} from ${truncate(url, 72)}. Found in the page's own resource list; reload the page for full request details.`,
 					matchedUrl: url,
 					loadTimeMs,
+					loadCount: perfSucceeded.length,
+					requestCount: matchingPerformanceEntries.length,
 				};
 			}
 
@@ -950,7 +981,7 @@
 					? values
 							.map(
 								(valueSummary) =>
-									`<code class="adcheck-code-chip">${escapeHtml(valueSummary.value)}</code>${valueSummary.count > 1 ? ` <span class="adcheck-count-badge">×${valueSummary.count}</span>` : ""}`,
+									`<span class="adcheck-attr-chip-group"><code class="adcheck-code-chip">${escapeHtml(valueSummary.value)}</code>${renderCopyButton(valueSummary.value, valueSummary.value ? `Copy ${valueSummary.value}` : "Copy empty value", true)}${valueSummary.count > 1 ? `<span class="adcheck-count-badge">×${valueSummary.count}</span>` : ""}</span>`,
 							)
 							.join(" ")
 					: status === "pending"
@@ -1219,38 +1250,47 @@
 		const container = document.createElement("div");
 		container.innerHTML = `
       <div class="adcheck-widget">
-        <button class="adcheck-pull-tab" id="adcheckToggleTab" type="button" aria-label="Show or hide AdCheck">
+        <button class="adcheck-pull-tab" id="adcheckToggleTab" type="button" aria-label="Show or hide AdCheck" title="Show or hide AdCheck (Alt+Shift+A)">
           <span>Open</span>
         </button>
         <div class="adcheck-widget-shell">
           <header class="adcheck-widget-header">
-            <div class="adcheck-widget-header-left">
-              <p class="adcheck-widget-kicker">Publisher page review</p>
-              <div class="adcheck-widget-title-row">
-                <h2 class="adcheck-widget-title">AdCheck</h2>
-                <span class="adcheck-badge" id="adcheckStatusBadge">0/0 clear</span>
+            <div class="adcheck-widget-header-top">
+              <div class="adcheck-widget-header-left">
+                <p class="adcheck-widget-kicker">Publisher page review</p>
+                <div class="adcheck-widget-title-row">
+                  <h2 class="adcheck-widget-title">AdCheck</h2>
+                  <span class="adcheck-badge" id="adcheckStatusBadge">0/0 clear</span>
+                </div>
+              </div>
+              <div class="adcheck-widget-actions">
+                <button
+                  class="adcheck-refresh-btn adcheck-theme-toggle-btn"
+                  id="adcheckThemeToggleButton"
+                  type="button"
+                  aria-label="Switch widget theme"
+                  title="Theme: Auto"
+                >
+                  ◐
+                </button>
+                <button
+                  class="adcheck-refresh-btn adcheck-side-toggle-btn"
+                  id="adcheckSideToggleButton"
+                  type="button"
+                  aria-label="Move AdCheck to the other side"
+                  title="Move AdCheck to the other side"
+                >
+                  ↔
+                </button>
+                <button class="adcheck-refresh-btn" id="adcheckRefreshButton" type="button" aria-label="Refresh checks" title="Refresh checks">&#8635;</button>
               </div>
             </div>
-            <div class="adcheck-widget-actions">
-              <button
-                class="adcheck-refresh-btn adcheck-theme-toggle-btn"
-                id="adcheckThemeToggleButton"
-                type="button"
-                aria-label="Switch widget theme"
-                title="Theme: Auto"
-              >
-                ◐
-              </button>
-              <button
-                class="adcheck-refresh-btn adcheck-side-toggle-btn"
-                id="adcheckSideToggleButton"
-                type="button"
-                aria-label="Move AdCheck to the other side"
-                title="Move AdCheck to the other side"
-              >
-                ↔
-              </button>
-              <button class="adcheck-refresh-btn" id="adcheckRefreshButton" type="button" aria-label="Refresh checks" title="Refresh checks">&#8635;</button>
+            <div class="adcheck-widget-header-bar">
+              <div class="adcheck-filter-pills" id="adcheckFilterPills" role="group" aria-label="Filter checks">
+                <button class="adcheck-filter-pill is-active" type="button" data-filter-mode="all" aria-pressed="true">All</button>
+                <button class="adcheck-filter-pill" type="button" data-filter-mode="failed" aria-pressed="false">Failed</button>
+              </div>
+              <div class="adcheck-blocked-banner is-hidden" id="adcheckBlockedBanner" role="status"></div>
             </div>
           </header>
           <div class="adcheck-group-list" id="adcheckResults"></div>
@@ -1287,6 +1327,8 @@
 		state.snapshot = createEmptySnapshot();
 		state.lastRenderSignature = "";
 		state.deadlineAt = null;
+		state.filterMode = "all";
+		state.collapsedGroups.clear();
 		hideInfoTooltip();
 		window.removeEventListener("scroll", scheduleInfoTooltipReposition, true);
 		window.removeEventListener("resize", scheduleInfoTooltipReposition);
@@ -1333,12 +1375,17 @@
 		}
 
 		const resolvedTheme = resolveWidgetTheme(state.settings.widgetTheme);
+		const activeBlockedRoutes = getActiveBlockedRoutes(state.settings);
+		const collapsedGroupsList = Array.from(state.collapsedGroups).sort();
 		const signature = JSON.stringify({
 			overrideError,
 			collapsed: state.settings.widgetCollapsed,
 			widgetSide: state.settings.widgetSide,
 			widgetTheme: state.settings.widgetTheme,
 			resolvedTheme,
+			filterMode: state.filterMode,
+			collapsedGroups: collapsedGroupsList,
+			blockedRoutes: activeBlockedRoutes.map((entry) => entry.value),
 			hints: state.rowHints,
 			snapshot: {
 				bundles: state.snapshot.bundles,
@@ -1356,12 +1403,13 @@
 		}
 
 		const sections = [
-			renderGroup("Bundles", "Scripts we expect to load", state.snapshot.bundles),
-			renderGroup("Page elements", "IDs you can jump to on the page", state.snapshot.domIds),
-			renderGroup("Class names", "Page classes tied to ad rendering", state.snapshot.classNames),
-			renderGroup("Attributes", "Values pulled directly from the DOM", state.snapshot.attributes),
-			renderGroup("Cookies", "Browser cookies this setup may rely on", state.snapshot.cookies),
+			renderGroup("bundles", "Bundles", "Scripts we expect to load", state.snapshot.bundles),
+			renderGroup("domIds", "Page elements", "IDs you can jump to on the page", state.snapshot.domIds),
+			renderGroup("classNames", "Class names", "Page classes tied to ad rendering", state.snapshot.classNames),
+			renderGroup("attributes", "Attributes", "Values pulled directly from the DOM", state.snapshot.attributes),
+			renderGroup("cookies", "Cookies", "Browser cookies this setup may rely on", state.snapshot.cookies),
 			renderGroup(
+				"localStorageKeys",
 				"Local storage",
 				"Page storage keys this setup may need",
 				state.snapshot.localStorageKeys,
@@ -1369,16 +1417,33 @@
 			renderWindowGlobalsGroup(state.snapshot.windowGlobals),
 		].join("");
 
+		const emptyFilterHtml =
+			state.filterMode === "failed" && !sections
+				? `<p class="adcheck-empty-filter-state" role="status">${
+						countTotalChecks() === 0
+							? "No checks configured yet."
+							: hasPendingChecks()
+								? "No failed checks so far — some checks are still running."
+								: "All checks are passing — no failed checks."
+					}</p>`
+				: "";
+
 		const widget = state.shadowRoot.querySelector<HTMLElement>(".adcheck-widget");
 		const results = state.shadowRoot.querySelector<HTMLElement>("#adcheckResults");
 		const badge = state.shadowRoot.querySelector<HTMLElement>("#adcheckStatusBadge");
 		const toggleLabel = state.shadowRoot.querySelector<HTMLElement>("#adcheckToggleTab span");
 		const themeButton = state.shadowRoot.querySelector<HTMLButtonElement>("#adcheckThemeToggleButton");
+		const blockedBanner = state.shadowRoot.querySelector<HTMLElement>("#adcheckBlockedBanner");
+		const allFilterBtn = state.shadowRoot.querySelector<HTMLButtonElement>('[data-filter-mode="all"]');
+		const failedFilterBtn = state.shadowRoot.querySelector<HTMLButtonElement>('[data-filter-mode="failed"]');
 
 		hideInfoTooltip();
 		widget?.classList.toggle("is-collapsed", state.settings.widgetCollapsed);
 		if (results) {
-			results.innerHTML = (overrideError ? `<p class="adcheck-override-alert" role="alert">${escapeHtml(overrideError)}</p>` : "") + sections;
+			results.innerHTML =
+				(overrideError ? `<p class="adcheck-override-alert" role="alert">${escapeHtml(overrideError)}</p>` : "") +
+				sections +
+				emptyFilterHtml;
 		}
 		state.root.classList.toggle("is-left", state.settings.widgetSide === "left");
 		state.root.classList.toggle("is-right", state.settings.widgetSide !== "left");
@@ -1388,6 +1453,28 @@
 			themeButton.textContent = meta.icon;
 			themeButton.title = meta.label;
 			themeButton.setAttribute("aria-label", meta.label);
+		}
+		const failedCount = countFailedChecks();
+		if (allFilterBtn && failedFilterBtn) {
+			const isFailedMode = state.filterMode === "failed";
+			allFilterBtn.classList.toggle("is-active", !isFailedMode);
+			allFilterBtn.setAttribute("aria-pressed", String(!isFailedMode));
+			failedFilterBtn.classList.toggle("is-active", isFailedMode);
+			failedFilterBtn.classList.toggle("has-failures", failedCount > 0);
+			failedFilterBtn.setAttribute("aria-pressed", String(isFailedMode));
+			failedFilterBtn.textContent = failedCount > 0 ? `Failed (${failedCount})` : "Failed";
+		}
+		if (blockedBanner) {
+			if (activeBlockedRoutes.length > 0) {
+				const routeLabel = activeBlockedRoutes.length === 1 ? "route" : "routes";
+				blockedBanner.classList.remove("is-hidden");
+				blockedBanner.title = `Active blocked routes: ${activeBlockedRoutes.map((entry) => entry.value).join(", ")}`;
+				blockedBanner.innerHTML = `<span class="adcheck-blocked-banner-icon" aria-hidden="true">⊘</span><span class="adcheck-blocked-banner-text">${activeBlockedRoutes.length} ${routeLabel} blocked</span>`;
+			} else {
+				blockedBanner.classList.add("is-hidden");
+				blockedBanner.textContent = "";
+				blockedBanner.removeAttribute("title");
+			}
 		}
 		if (badge) {
 			const passing = countPassingChecks();
@@ -1405,28 +1492,48 @@
 		state.lastRenderSignature = signature;
 	}
 
-	function renderGroup(title: string, description: string, results: CheckResultBase[]): string {
+	function renderGroup(groupKey: string, title: string, description: string, results: CheckResultBase[]): string {
 		if (results.length === 0) {
 			return "";
 		}
+		const visibleResults =
+			state.filterMode === "failed"
+				? results.filter((result) => result.status === "fail")
+				: results;
+		if (visibleResults.length === 0) {
+			return "";
+		}
+		const isCollapsed = state.collapsedGroups.has(groupKey);
 		const passedCount = results.filter((result) => result.status === "pass").length;
 		const allPass = passedCount === results.length;
-		const metaClass = allPass ? "adcheck-group-meta is-all-pass" : "adcheck-group-meta";
+		const metaText =
+			state.filterMode === "failed"
+				? `${visibleResults.length} failed`
+				: `${passedCount}/${results.length}`;
+		const metaClass =
+			state.filterMode === "failed"
+				? "adcheck-group-meta is-has-fail"
+				: allPass
+					? "adcheck-group-meta is-all-pass"
+					: "adcheck-group-meta";
 
 		return `
-      <section class="adcheck-group">
+      <section class="adcheck-group${isCollapsed ? " is-collapsed" : ""}" data-group="${escapeAttribute(groupKey)}">
         <div class="adcheck-group-heading">
-          <h3 class="adcheck-group-title">
-            ${escapeHtml(title)}
+          <div class="adcheck-group-title">
+            <button class="adcheck-group-toggle" type="button" data-group-toggle="${escapeAttribute(groupKey)}" aria-expanded="${String(!isCollapsed)}">
+              <span class="adcheck-group-chevron" aria-hidden="true">›</span>
+              <span class="adcheck-group-title-text">${escapeHtml(title)}</span>
+            </button>
             <button class="adcheck-info-btn" type="button" aria-label="About this section">
               <span class="adcheck-info-icon">i</span>
               <span class="adcheck-info-tooltip">${escapeHtml(description)}</span>
             </button>
-          </h3>
-          <div class="${metaClass}">${passedCount}/${results.length}</div>
+          </div>
+          <div class="${metaClass}">${metaText}</div>
         </div>
         <div class="adcheck-results">
-          ${results.map((result) => renderResult(result)).join("")}
+          ${visibleResults.map((result) => renderResult(result)).join("")}
         </div>
       </section>
     `;
@@ -1436,6 +1543,7 @@
 		const rowClass = `adcheck-result-row is-${result.status}${isDomResult(result) ? " is-clickable" : ""}`;
 		const statusIcon = result.status === "pass" ? "✓" : result.status === "fail" ? "×" : "";
 		const hint = state.rowHints[result.key];
+		const duplicateBadge = isBundleResult(result) ? renderDuplicateBundleBadge(result) : "";
 		const domAction =
 			isDomResult(result) && result.found
 				? `<button class="adcheck-dom-jump" data-dom-id="${escapeAttribute(result.targetId)}" type="button">↗ Jump to element</button>`
@@ -1451,6 +1559,36 @@
 			? "adcheck-result-detail is-failure"
 			: "adcheck-result-detail";
 
+		let expandableBlock = "";
+		let actionButtons = "";
+
+		if (isBundleResult(result) && result.matchedUrl) {
+			if (result.matchedUrl.length > 72) {
+				expandableBlock = `
+          <details class="adcheck-global-expand">
+            <summary class="adcheck-global-expand-btn">Show full URL</summary>
+            <pre class="adcheck-global-value-full adcheck-value-wrap">${escapeHtml(result.matchedUrl)}</pre>
+          </details>`;
+			}
+			actionButtons += renderCopyButton(result.matchedUrl, "Copy URL");
+		} else if (isStorageResult(result) && result.status === "pass" && result.valuePreview !== undefined) {
+			if (result.valuePreview.length > 54) {
+				expandableBlock = `
+          <details class="adcheck-global-expand">
+            <summary class="adcheck-global-expand-btn">Show full value</summary>
+            <pre class="adcheck-global-value-full adcheck-value-wrap">${escapeHtml(result.valuePreview)}</pre>
+          </details>`;
+			}
+			if (result.valuePreview.length > 0) {
+				actionButtons += renderCopyButton(result.valuePreview, "Copy value");
+			}
+		}
+
+		const pathBlock =
+			result.sourceName && result.sourceName !== result.label
+				? `<div class="adcheck-result-path-row"><p class="adcheck-result-path">${escapeHtml(result.sourceName)}</p>${renderCopyButton(result.sourceName, "Copy name", true)}</div>`
+				: "";
+
 		return `
       <div class="${rowClass}" ${isDomResult(result) ? `data-dom-result="${escapeAttribute(result.targetId)}"` : ""}>
         <div class="adcheck-status-icon is-${result.status}">${statusIcon}</div>
@@ -1458,13 +1596,16 @@
           <div class="adcheck-result-label-row">
             <span class="adcheck-result-label" title="${escapeAttribute(result.sourceName ?? result.label)}">${escapeHtml(result.label)}</span>
             <span class="adcheck-result-pill is-${result.status}">${escapeHtml(result.status)}</span>
+            ${duplicateBadge}
             <button class="adcheck-info-btn" type="button" aria-label="What does this check?">
               <span class="adcheck-info-icon">i</span>
               <span class="adcheck-info-tooltip">${escapeHtml(result.explanation)}</span>
             </button>
           </div>
-          ${result.sourceName && result.sourceName !== result.label ? `<p class="adcheck-result-path">${escapeHtml(result.sourceName)}</p>` : ""}
+          ${pathBlock}
           <p class="${detailClass}">${visibleDetail}</p>
+          ${expandableBlock}
+          ${actionButtons ? `<div class="adcheck-result-actions">${actionButtons}</div>` : ""}
           ${hint ? `<p class="adcheck-result-detail is-failure">${escapeHtml(hint)}</p>` : ""}
           ${domAction}
         </div>
@@ -1476,12 +1617,30 @@
 		if (results.length === 0) {
 			return "";
 		}
+		const visibleResults =
+			state.filterMode === "failed"
+				? results.filter((result) => result.status === "fail")
+				: results;
+		if (visibleResults.length === 0) {
+			return "";
+		}
 
+		const groupKey = "windowGlobals";
+		const isCollapsed = state.collapsedGroups.has(groupKey);
 		const passedCount = results.filter((result) => result.status === "pass").length;
 		const allPass = passedCount === results.length;
-		const metaClass = allPass ? "adcheck-group-meta is-all-pass" : "adcheck-group-meta";
+		const metaText =
+			state.filterMode === "failed"
+				? `${visibleResults.length} failed`
+				: `${passedCount}/${results.length}`;
+		const metaClass =
+			state.filterMode === "failed"
+				? "adcheck-group-meta is-has-fail"
+				: allPass
+					? "adcheck-group-meta is-all-pass"
+					: "adcheck-group-meta";
 
-		const rows = results
+		const rows = visibleResults
 			.map((result) => {
 				const statusIcon = result.status === "pass" ? "✓" : result.status === "fail" ? "×" : "";
 				const hint = state.rowHints[result.key];
@@ -1491,6 +1650,7 @@
 						: "";
 
 				let valueBlock = "";
+				let actionButtons = "";
 				if (result.status === "pass") {
 					if (result.isLargeObject) {
 						// Build a readable summary line instead of truncating
@@ -1517,7 +1677,17 @@
 					} else {
 						valueBlock = `<code class="adcheck-code-chip adcheck-global-code">${escapeHtml(result.rawValue)}</code>`;
 					}
+					actionButtons += renderCopyButton(result.rawValue, "Copy value");
 				}
+
+				const hasCustomLabel = result.label !== result.path;
+				if (!hasCustomLabel) {
+					actionButtons += renderCopyButton(result.path, "Copy path");
+				}
+
+				const pathBlock = hasCustomLabel
+					? `<div class="adcheck-result-path-row"><p class="adcheck-result-path">${escapeHtml(result.path)}</p>${renderCopyButton(result.path, "Copy path", true)}</div>`
+					: "";
 
 				const detailText = result.failureMessage
 					? `<p class="adcheck-result-detail is-failure">${escapeHtml(result.failureMessage)}</p>`
@@ -1538,9 +1708,10 @@
                   <span class="adcheck-info-tooltip">${escapeHtml(result.explanation)}</span>
                 </button>
               </div>
-              ${result.label !== result.path ? `<p class="adcheck-result-path">${escapeHtml(result.path)}</p>` : ""}
+              ${pathBlock}
               ${detailText}
               ${valueBlock}
+              ${actionButtons ? `<div class="adcheck-result-actions">${actionButtons}</div>` : ""}
               ${hint ? `<p class="adcheck-result-detail is-failure">${escapeHtml(hint)}</p>` : ""}
             </div>
           </div>
@@ -1549,16 +1720,19 @@
 			.join("");
 
 		return `
-      <section class="adcheck-group">
+      <section class="adcheck-group${isCollapsed ? " is-collapsed" : ""}" data-group="${groupKey}">
         <div class="adcheck-group-heading">
-          <h3 class="adcheck-group-title">
-            Window globals
+          <div class="adcheck-group-title">
+            <button class="adcheck-group-toggle" type="button" data-group-toggle="${groupKey}" aria-expanded="${String(!isCollapsed)}">
+              <span class="adcheck-group-chevron" aria-hidden="true">›</span>
+              <span class="adcheck-group-title-text">Window globals</span>
+            </button>
             <button class="adcheck-info-btn" type="button" aria-label="About this section">
               <span class="adcheck-info-icon">i</span>
               <span class="adcheck-info-tooltip">Values read from the page's window object</span>
             </button>
-          </h3>
-          <div class="${metaClass}">${passedCount}/${results.length}</div>
+          </div>
+          <div class="${metaClass}">${metaText}</div>
         </div>
         <div class="adcheck-results">
           ${rows}
@@ -1596,6 +1770,18 @@
 				void persistWidgetTheme(nextWidgetTheme(state.settings.widgetTheme));
 			});
 
+		for (const button of Array.from(
+			state.shadowRoot.querySelectorAll<HTMLButtonElement>("[data-filter-mode]"),
+		)) {
+			button.addEventListener("click", () => {
+				const mode = button.dataset.filterMode === "failed" ? "failed" : "all";
+				if (state.filterMode !== mode) {
+					state.filterMode = mode;
+					renderWidget();
+				}
+			});
+		}
+
 		state.shadowRoot.addEventListener("pointerover", handleInfoTooltipEvent);
 		state.shadowRoot.addEventListener("pointerout", handleInfoTooltipEvent);
 		state.shadowRoot.addEventListener("focusin", handleInfoTooltipEvent);
@@ -1613,6 +1799,32 @@
 		}
 
 		for (const button of Array.from(
+			state.shadowRoot.querySelectorAll<HTMLButtonElement>("[data-group-toggle]"),
+		)) {
+			button.addEventListener("click", () => {
+				const groupKey = button.dataset.groupToggle ?? "";
+				if (!groupKey) {
+					return;
+				}
+				if (state.collapsedGroups.has(groupKey)) {
+					state.collapsedGroups.delete(groupKey);
+				} else {
+					state.collapsedGroups.add(groupKey);
+				}
+				renderWidget();
+			});
+		}
+
+		for (const button of Array.from(
+			state.shadowRoot.querySelectorAll<HTMLButtonElement>("[data-copy-value]"),
+		)) {
+			button.addEventListener("click", (event: Event) => {
+				event.stopPropagation();
+				void handleCopyClick(button);
+			});
+		}
+
+		for (const button of Array.from(
 			state.shadowRoot.querySelectorAll<HTMLButtonElement>("[data-dom-id]"),
 		)) {
 			button.addEventListener("click", (event: Event) => {
@@ -1622,10 +1834,97 @@
 		}
 
 		for (const row of Array.from(state.shadowRoot.querySelectorAll<HTMLElement>("[data-dom-result]"))) {
-			row.addEventListener("click", () => {
+			row.addEventListener("click", (event: Event) => {
+				const target = event.target instanceof Element ? event.target : null;
+				if (target?.closest("button, details, summary")) {
+					return;
+				}
 				void navigateToDomId(row.dataset.domResult ?? "");
 			});
 		}
+	}
+
+	const copyResetTimers = new WeakMap<HTMLButtonElement, number>();
+
+	async function handleCopyClick(button: HTMLButtonElement): Promise<void> {
+		const value = button.dataset.copyValue ?? "";
+		const copied = await copyToClipboard(value);
+		if (!copied) {
+			return;
+		}
+
+		const existingTimer = copyResetTimers.get(button);
+		if (existingTimer !== undefined) {
+			window.clearTimeout(existingTimer);
+		}
+
+		const originalHtml = button.dataset.originalHtml ?? button.innerHTML;
+		button.dataset.originalHtml = originalHtml;
+		const isCompact = button.classList.contains("is-compact");
+		button.classList.add("is-copied");
+		button.innerHTML = isCompact
+			? CHECK_ICON_SVG
+			: `${CHECK_ICON_SVG}<span class="adcheck-copy-btn-text">Copied</span>`;
+
+		const timer = window.setTimeout(() => {
+			button.classList.remove("is-copied");
+			if (button.dataset.originalHtml) {
+				button.innerHTML = button.dataset.originalHtml;
+			}
+			copyResetTimers.delete(button);
+		}, 1200);
+		copyResetTimers.set(button, timer);
+	}
+
+	async function copyToClipboard(text: string): Promise<boolean> {
+		try {
+			if (typeof navigator !== "undefined" && navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+				await navigator.clipboard.writeText(text);
+				return true;
+			}
+		} catch {
+			// Fall back to execCommand when Clipboard API is restricted.
+		}
+
+		try {
+			const textarea = document.createElement("textarea");
+			textarea.value = text;
+			textarea.setAttribute("readonly", "");
+			textarea.style.position = "fixed";
+			textarea.style.top = "-9999px";
+			textarea.style.opacity = "0";
+			document.body?.appendChild(textarea);
+			textarea.select();
+			const ok = typeof document.execCommand === "function" && document.execCommand("copy");
+			textarea.remove();
+			return ok;
+		} catch {
+			return false;
+		}
+	}
+
+	function renderCopyButton(value: string, label: string, compact = false): string {
+		const compactClass = compact ? " is-compact" : "";
+		return `<button class="adcheck-copy-btn${compactClass}" type="button" data-copy-value="${escapeAttribute(value)}" aria-label="${escapeAttribute(label)}" title="${escapeAttribute(label)}">${COPY_ICON_SVG}${compact ? "" : `<span class="adcheck-copy-btn-text">${escapeHtml(label)}</span>`}</button>`;
+	}
+
+	function renderDuplicateBundleBadge(result: BundleCheckResult): string {
+		if ((result.loadCount ?? 0) > 1) {
+			const count = result.loadCount!;
+			return `<span class="adcheck-duplicate-badge" title="This bundle script was loaded ${count} times on this page — check for duplicate tag installation.">Loaded ${count}×</span>`;
+		}
+		if ((result.requestCount ?? 0) > 1) {
+			const count = result.requestCount!;
+			return `<span class="adcheck-duplicate-badge" title="This bundle script was requested ${count} times on this page.">Requested ${count}×</span>`;
+		}
+		return "";
+	}
+
+	function getActiveBlockedRoutes(settings: Settings): AdCheckShared.BlockedRouteEntry[] {
+		if (!settings.enabled || !settings.blockedRoutesEnabled || shouldIgnoreCurrentPage(settings)) {
+			return [];
+		}
+		return settings.blockedRoutes.filter((entry) => entry.enabled && entry.value.trim().length > 0);
 	}
 
 	function handleInfoTooltipEvent(event: Event): void {
@@ -1924,6 +2223,8 @@
 			...state.settings,
 			widgetCollapsed: nextCollapsed,
 		};
+		state.settings = merged;
+		renderWidget();
 
 		try {
 			await chrome.storage.sync.set({
@@ -2043,6 +2344,20 @@
 		];
 
 		return allResults.filter((result) => result.status === "pass").length;
+	}
+
+	function countFailedChecks(): number {
+		const allResults = [
+			...state.snapshot.bundles,
+			...state.snapshot.classNames,
+			...state.snapshot.domIds,
+			...state.snapshot.attributes,
+			...state.snapshot.cookies,
+			...state.snapshot.localStorageKeys,
+			...state.snapshot.windowGlobals,
+		];
+
+		return allResults.filter((result) => result.status === "fail").length;
 	}
 
 	function countTotalChecks(): number {
@@ -2232,5 +2547,13 @@
 
 	function isDomResult(result: CheckResultBase): result is DomCheckResult {
 		return result.key.startsWith("dom:");
+	}
+
+	function isBundleResult(result: CheckResultBase): result is BundleCheckResult {
+		return result.key.startsWith("bundle:");
+	}
+
+	function isStorageResult(result: CheckResultBase): result is StorageCheckResult {
+		return result.key.startsWith("cookie:") || result.key.startsWith("localStorage:");
 	}
 })();

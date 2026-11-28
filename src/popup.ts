@@ -17,6 +17,13 @@
 
 	const formRoot = document.getElementById("settingsForm") as HTMLDivElement | null;
 	const saveButton = document.getElementById("saveButton") as HTMLButtonElement | null;
+	const unsavedChangesHint = document.getElementById(
+		"unsavedChangesHint",
+	) as HTMLParagraphElement | null;
+	const popupVersion = document.getElementById("popupVersion") as HTMLSpanElement | null;
+	const popupVersionDivider = document.getElementById(
+		"popupVersionDivider",
+	) as HTMLSpanElement | null;
 	const resetDefaultsButton = document.getElementById(
 		"resetDefaultsButton",
 	) as HTMLButtonElement | null;
@@ -83,11 +90,15 @@
 		pickedSelection: SitePickerSelection | null;
 		userScriptStatus: UserScriptStatus | null;
 		currentSettings: Settings;
+		savedSettings: Settings;
+		savedSettingsSnapshot: string;
 	} = {
 		activeSite: null,
 		pickedSelection: null,
 		userScriptStatus: null,
 		currentSettings: AdCheckShared.cloneDefaultSettings(),
+		savedSettings: AdCheckShared.cloneDefaultSettings(),
+		savedSettingsSnapshot: "",
 	};
 
 	void initializePopup();
@@ -130,15 +141,29 @@
 		const settings = await loadSettings();
 		popupState.currentSettings = settings;
 		renderSettingsForm(settings);
+		setSavedSettingsSnapshot(settings);
 		populateImportExportInput(settings);
 		setImportEditorVisible(false);
 		setSiteOverrideEditorVisible(false);
 		updateDevBuildRibbon();
+		renderPopupVersion();
 		await initializeSiteOverridePanel();
 		renderIgnoreSiteControl(settings);
 
 		saveButton.addEventListener("click", () => {
 			void saveSettings();
+		});
+
+		document.addEventListener("keydown", (event: KeyboardEvent) => {
+			if (
+				(event.metaKey || event.ctrlKey) &&
+				!event.altKey &&
+				!event.shiftKey &&
+				event.key.toLowerCase() === "s"
+			) {
+				event.preventDefault();
+				void saveSettings();
+			}
 		});
 
 		enabledToggle.addEventListener("change", () => {
@@ -237,6 +262,55 @@
 		}
 
 		devBuildRibbon.remove();
+	}
+
+	function renderPopupVersion(): void {
+		if (!popupVersion) {
+			return;
+		}
+
+		const version = chrome.runtime?.getManifest?.()?.version?.trim() ?? "";
+		if (!version) {
+			popupVersion.classList.add("is-hidden");
+			popupVersionDivider?.classList.add("is-hidden");
+			return;
+		}
+
+		popupVersion.textContent = `v${version}`;
+		popupVersion.classList.remove("is-hidden");
+		popupVersionDivider?.classList.remove("is-hidden");
+	}
+
+	function setSavedSettingsSnapshot(settings: Settings): void {
+		popupState.savedSettings = AdCheckShared.mergeSettings(settings);
+		popupState.savedSettingsSnapshot = serializeSettings(popupState.savedSettings);
+		updateUnsavedChangesIndicator();
+	}
+
+	function hasUnsavedChanges(): boolean {
+		if (!popupState.savedSettingsSnapshot) {
+			return false;
+		}
+		return serializeSettings(collectSettingsFromForm()) !== popupState.savedSettingsSnapshot;
+	}
+
+	function updateUnsavedChangesIndicator(): void {
+		if (!saveButton) {
+			return;
+		}
+
+		const dirty = hasUnsavedChanges();
+		saveButton.classList.toggle("is-dirty", dirty);
+		saveButton.dataset.dirty = dirty ? "true" : "false";
+		saveButton.textContent = dirty ? "Save settings •" : "Save settings";
+
+		if (unsavedChangesHint) {
+			unsavedChangesHint.classList.toggle("is-hidden", !dirty);
+			const isMac = /mac/i.test(navigator.platform || navigator.userAgent);
+			unsavedChangesHint.textContent = dirty
+				? `Unsaved changes · Press ${isMac ? "⌘S" : "Ctrl+S"} to save`
+				: "";
+		}
 	}
 
 	function renderSiteOverrideUnavailable(): void {
@@ -620,6 +694,11 @@
 			const target = event.target as HTMLElement | null;
 			if (target instanceof HTMLInputElement && (target.hasAttribute("data-wg-path") || target.hasAttribute("data-section-key"))) target.title = target.value;
 			renderUserScriptWarning();
+			updateUnsavedChangesIndicator();
+		};
+		formRoot.onchange = () => {
+			renderUserScriptWarning();
+			updateUnsavedChangesIndicator();
 		};
 		renderIgnoreSiteControl(settings);
 	}
@@ -888,6 +967,7 @@
 		if (list && list.children.length === 0) {
 			addRow(button.dataset.removeRow ?? "");
 		}
+		updateUnsavedChangesIndicator();
 	}
 
 	async function saveSettings(): Promise<void> {
@@ -909,6 +989,7 @@
 				type: "SYNC_ACTION_STATE",
 			} satisfies AdCheckShared.RuntimeMessage);
 			renderSettingsForm(settings);
+			setSavedSettingsSnapshot(settings);
 			populateImportExportInput(settings);
 			showStatus(message);
 		} catch (error: unknown) {
@@ -1218,26 +1299,32 @@
 			});
 		}
 
-		for (const input of Array.from(blockedRoutesList.querySelectorAll<HTMLInputElement>("[data-blocked-route-enabled]"))) {
-			input.addEventListener("change", () => {
-				persistBlockedRoutesState();
-			});
+		for (const row of Array.from(blockedRoutesList.querySelectorAll<HTMLElement>(".adcheck-blocked-route-row"))) {
+			bindBlockedRouteRow(row);
 		}
+	}
 
-		for (const input of Array.from(blockedRoutesList.querySelectorAll<HTMLInputElement>("[data-blocked-route-value]"))) {
-			input.addEventListener("input", () => {
-				persistBlockedRoutesState();
-        const label = input.closest("[data-blocked-route-row]")?.querySelector("[data-blocked-route-status]");
-        if (label) label.textContent = "Unsaved; save to validate and install.";
-			});
-		}
+	function bindBlockedRouteRow(row: HTMLElement): void {
+		const enabledInput = row.querySelector<HTMLInputElement>("[data-blocked-route-enabled]");
+		enabledInput?.addEventListener("change", () => {
+			persistBlockedRoutesState();
+			updateUnsavedChangesIndicator();
+		});
 
-		for (const button of Array.from(blockedRoutesList.querySelectorAll<HTMLButtonElement>("[data-blocked-route-remove]"))) {
-			button.addEventListener("click", () => {
-				button.closest(".adcheck-blocked-route-row")?.remove();
-				persistBlockedRoutesState();
-			});
-		}
+		const valueInput = row.querySelector<HTMLInputElement>("[data-blocked-route-value]");
+		valueInput?.addEventListener("input", () => {
+			persistBlockedRoutesState();
+			const label = row.querySelector("[data-blocked-route-status]");
+			if (label) label.textContent = "Unsaved; save to validate and install.";
+			updateUnsavedChangesIndicator();
+		});
+
+		const removeButton = row.querySelector<HTMLButtonElement>("[data-blocked-route-remove]");
+		removeButton?.addEventListener("click", () => {
+			row.remove();
+			persistBlockedRoutesState();
+			updateUnsavedChangesIndicator();
+		});
 	}
 
 	function addBlockedRouteRow(): void {
@@ -1254,7 +1341,7 @@
 		}
 
 		blockedRoutesList.appendChild(row);
-		bindBlockedRouteActions();
+		bindBlockedRouteRow(row);
 		row.querySelector<HTMLInputElement>("[data-blocked-route-value]")?.focus();
 	}
 
@@ -1266,6 +1353,9 @@
       stored.blockedRoutesEnabled = enabled;
       await chrome.storage.sync.set({[AdCheckShared.STORAGE_KEY]: stored});
       if (popupState.currentSettings) popupState.currentSettings.blockedRoutesEnabled = enabled;
+      popupState.savedSettings.blockedRoutesEnabled = enabled;
+      popupState.savedSettingsSnapshot = serializeSettings(popupState.savedSettings);
+      updateUnsavedChangesIndicator();
       await refreshBlockingStatus();
       showStatus(enabled ? "Route blocking turned on." : "Route blocking turned off. Nothing is blocked.");
     } catch (error: unknown) {
@@ -1393,6 +1483,7 @@
 		if (list && list.children.length === 0) {
 			addWindowGlobalRow();
 		}
+		updateUnsavedChangesIndicator();
 	}
 
 	function collectWindowGlobalsFromForm(): AdCheckShared.WindowGlobalEntry[] {

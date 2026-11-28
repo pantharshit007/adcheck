@@ -1141,12 +1141,37 @@
 .adcheck-popup-toolbar {
     display: flex;
     flex-direction: column;
-    gap: 10px;
+    gap: 8px;
     padding: 12px 20px 14px;
     border-top: 1px solid rgba(192, 57, 43, 0.08);
-    background: rgba(255, 250, 249, 0.8);
+    background: rgba(255, 250, 249, 0.92);
+    backdrop-filter: blur(8px);
     position: sticky;
     bottom: 0;
+    z-index: 3;
+}
+
+.adcheck-unsaved-hint {
+    margin: 0;
+    padding: 5px 10px;
+    border-radius: 8px;
+    border: 1px solid rgba(176, 106, 16, 0.24);
+    background: rgba(176, 106, 16, 0.09);
+    color: var(--adcheck-warning);
+    font-size: 11px;
+    font-weight: 700;
+    line-height: 1.35;
+    text-align: center;
+}
+
+.adcheck-unsaved-hint.is-hidden {
+    display: none;
+}
+
+.adcheck-button-primary.is-dirty {
+    box-shadow:
+        0 0 0 3px rgba(192, 57, 43, 0.22),
+        0 10px 20px rgba(192, 57, 43, 0.3);
 }
 
 .adcheck-config-section-header {
@@ -1697,6 +1722,19 @@
     font-size: 12px;
     user-select: none;
     opacity: 0.5;
+}
+
+.adcheck-popup-meta-divider.is-hidden,
+.adcheck-popup-version.is-hidden {
+    display: none;
+}
+
+.adcheck-popup-version {
+    color: var(--adcheck-ink-soft);
+    font-family: "SF Mono", "Fira Code", "Cascadia Code", ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 11px;
+    font-weight: 600;
+    letter-spacing: 0.02em;
 }
 
 .adcheck-toggle-card {

@@ -13,11 +13,13 @@ function fixture(kind = 'background') {
   const listeners = {};
   const event = name => ({addListener(fn) {listeners[name] = fn;}});
   let rules = [], dynamic = [], writes = 0, notifications = 0;
+  const sentMessages = [];
   const timers = new Map(); let timerId = 0; const microtasks = [];
   const chrome = {
-    runtime: {onInstalled: event('installed'), onMessage: event('message')},
+    runtime: {onInstalled: event('installed'), onMessage: event('message'), getManifest: () => ({version: '1.3.0'})},
+    commands: {onCommand: event('command')},
     storage: {onChanged: event('settings'), sync: {get: async () => ({}), set: async () => {}}, session: {get: async () => ({}), set: async () => {writes++;}, remove: async () => {}}},
-    tabs: {onActivated: event('activated'), onUpdated: event('updated'), onRemoved: event('removed'), query: async () => [{id: 1, url: 'https://publisher.test/'}], sendMessage: async () => {notifications++;}},
+    tabs: {onActivated: event('activated'), onUpdated: event('updated'), onRemoved: event('removed'), query: async () => [{id: 1, url: 'https://publisher.test/'}], sendMessage: async (tabId, message) => {notifications++; sentMessages.push({tabId, message});}},
     webRequest: {onBeforeRequest: event('before'), onCompleted: event('completed'), onErrorOccurred: event('error')},
     action: {setBadgeText: async () => {}, setBadgeBackgroundColor: async () => {}, setIcon: async () => {}},
     declarativeNetRequest: {
@@ -28,13 +30,13 @@ function fixture(kind = 'background') {
     }
   };
   const warnings = [];
-  const context = vm.createContext({chrome, console: {...console, warn: (...args) => warnings.push(args)}, URL, queueMicrotask(fn) {microtasks.push(fn);}, navigator: {userAgent: 'Chrome/140'}, self: {importScripts() {}}, setTimeout(fn) {timers.set(++timerId, fn); return timerId;}, clearTimeout(id) {timers.delete(id);}, window: {__ADCHECK_BOOTSTRAPPED__: true, location: {hostname: 'publisher.test'}}, document: {cookie: '', getElementById: () => null, querySelector: selector => {if(selector === '[') throw Error('Invalid selector');return null;}}});
+  const context = vm.createContext({chrome, console: {...console, warn: (...args) => warnings.push(args)}, URL, queueMicrotask(fn) {microtasks.push(fn);}, navigator: {userAgent: 'Chrome/140'}, self: {importScripts() {}}, setTimeout(fn) {timers.set(++timerId, fn); return timerId;}, clearTimeout(id) {timers.delete(id);}, window: {__ADCHECK_BOOTSTRAPPED__: true, location: {hostname: 'publisher.test', href: 'https://publisher.test/'}}, document: {cookie: '', getElementById: () => null, querySelector: selector => {if(selector === '[') throw Error('Invalid selector');return null;}, querySelectorAll: () => []}});
   evaluate(context, 'src/shared/defaults.ts');
   if (kind === 'background') evaluate(context, 'src/background.ts', 'settingsCache, getTabState, pendingRequests, syncBlockedRouteRules, ensureSettings, unready: () => {trackingReady = false;}, ready: () => {trackingReady = true; for (const event of earlyEvents.splice(0)) event();}, getStatus: () => blockingStatus, earlyEventCount: () => earlyEvents.length');
   else if (kind === 'popup') evaluate(context, 'src/popup.ts', 'parseBackup');
-  else evaluate(context, 'src/content.ts', 'state, buildSnapshot, buildBundleResults, buildWindowGlobalResults, runChecks, applySettings, executeOverrideScriptsInOrder, teardownSiteOverride, tryApplySiteOverride');
+  else evaluate(context, 'src/content.ts', 'state, buildSnapshot, buildBundleResults, buildWindowGlobalResults, runChecks, applySettings, executeOverrideScriptsInOrder, teardownSiteOverride, tryApplySiteOverride, getActiveBlockedRoutes, renderGroup, renderResult, renderWindowGlobalsGroup, renderDuplicateBundleBadge');
   if (kind === "background") context.api.ready();
-  return {context, chrome, warnings, listeners, microtasks, api: context.api, shared: context.AdCheckShared, timers, rules: () => rules, writes: () => writes, notifications: () => notifications};
+  return {context, chrome, warnings, listeners, microtasks, api: context.api, shared: context.AdCheckShared, timers, rules: () => rules, writes: () => writes, notifications: () => notifications, sentMessages};
 }
 const request = (id, extra = {}) => ({tabId: 1, requestId: String(id), type: 'script', url: 'https://cdn.test/script.js?secret=123', timeStamp: 100, ...extra});
 
@@ -346,4 +348,109 @@ test('tab closure queues removal after an in-flight storage write', async () => 
   for (const timer of f.timers.values()) timer(); await flush();
   f.listeners.removed(1); release(); await flush();
   assert.deepEqual(stored,{}); assert.equal(f.api.pendingRequests.size,0);
+});
+
+test('duplicate bundle loads surface Loaded N× and Requested N× badges', () => {
+  const f = fixture('content');
+  f.api.state.settings.bundles = ['script.js'];
+  f.api.state.networkState.history = [
+    {...request(1), resourceType: 'script', status: 'completed', statusCode: 200, loadTimeMs: 12},
+    {...request(2), resourceType: 'script', status: 'completed', statusCode: 200, loadTimeMs: 18}
+  ];
+  const [dupPass] = f.api.buildBundleResults();
+  assert.equal(dupPass.loadCount, 2);
+  assert.equal(dupPass.requestCount, 2);
+  assert.match(f.api.renderResult(dupPass), /Loaded 2×/);
+
+  f.api.state.networkState.history = [
+    {...request(1), resourceType: 'script', status: 'completed', statusCode: 200, loadTimeMs: 12},
+    {...request(2), resourceType: 'script', status: 'completed', statusCode: 500, loadTimeMs: 25}
+  ];
+  const [dupMixed] = f.api.buildBundleResults();
+  assert.equal(dupMixed.loadCount, 1);
+  assert.equal(dupMixed.requestCount, 2);
+  assert.match(f.api.renderResult(dupMixed), /Requested 2×/);
+});
+
+test('active blocked routes helper respects enabled, master toggle, rule checkboxes, and ignored domains', () => {
+  const f = fixture('content');
+  const base = {
+    ...f.shared.cloneDefaultSettings(),
+    enabled: true,
+    blockedRoutesEnabled: true,
+    blockedRoutes: [{value: 'ads.js', enabled: true}, {value: 'pixel.js', enabled: false}, {value: '/track/i', enabled: true}]
+  };
+  assert.equal(f.api.getActiveBlockedRoutes(base).length, 2);
+  assert.equal(f.api.getActiveBlockedRoutes({...base, blockedRoutesEnabled: false}).length, 0);
+  assert.equal(f.api.getActiveBlockedRoutes({...base, enabled: false}).length, 0);
+  assert.equal(f.api.getActiveBlockedRoutes({...base, ignoredDomains: ['publisher.test']}).length, 0);
+});
+
+test('expandable values, copy buttons, failed-only filter, and collapsible groups render properly', () => {
+  const f = fixture('content');
+  const longCookie = 'x'.repeat(80);
+  const longUrl = 'https://cdn.example.com/very/long/path/to/ad-delivery-bundle/version/2026/script.js';
+  const cookiePass = {
+    key: 'cookie:uid', label: 'User ID', sourceName: 'uid', status: 'pass',
+    explanation: 'cookie', detail: `Cookie available: "${longCookie.slice(0, 53)}…".`,
+    storageKind: 'cookie', valuePreview: longCookie
+  };
+  const cookieFail = {
+    key: 'cookie:missing', label: 'missing', sourceName: 'missing', status: 'fail',
+    explanation: 'cookie', detail: 'Cookie not found.', failureMessage: 'Cookie not found.',
+    storageKind: 'cookie'
+  };
+  const bundlePass = {
+    key: 'bundle:script.js', label: 'script.js', status: 'pass',
+    explanation: 'bundle', detail: 'Loaded', matchedUrl: longUrl, loadTimeMs: 10, loadCount: 1, requestCount: 1
+  };
+
+  const cookieHtml = f.api.renderResult(cookiePass);
+  assert.match(cookieHtml, /Show full value/);
+  assert.match(cookieHtml, /data-copy-value="x{80}"/);
+  assert.match(cookieHtml, /data-copy-value="uid"/);
+
+  const bundleHtml = f.api.renderResult(bundlePass);
+  assert.match(bundleHtml, /Show full URL/);
+  assert.match(bundleHtml, /Copy URL/);
+
+  // Filter to failed only
+  f.api.state.filterMode = 'failed';
+  const filteredGroup = f.api.renderGroup('cookies', 'Cookies', 'desc', [cookiePass, cookieFail]);
+  assert.doesNotMatch(filteredGroup, /User ID/);
+  assert.match(filteredGroup, /missing/);
+  assert.match(filteredGroup, /1 failed/);
+
+  // Collapsed group
+  f.api.state.filterMode = 'all';
+  f.api.state.collapsedGroups.add('cookies');
+  const collapsedGroup = f.api.renderGroup('cookies', 'Cookies', 'desc', [cookiePass, cookieFail]);
+  assert.match(collapsedGroup, /adcheck-group is-collapsed/);
+  assert.match(collapsedGroup, /aria-expanded="false"/);
+});
+
+test('toggle-widget keyboard command notifies active non-ignored tab only when enabled', async () => {
+  const f = fixture('background');
+  const settings = {...f.shared.cloneDefaultSettings(), enabled: true};
+  f.chrome.storage.sync.get = async () => ({'adcheck-settings': settings});
+
+  // Enabled on normal tab -> sends TOGGLE_WIDGET
+  f.listeners.command('toggle-widget');
+  await flush();
+  assert.equal(f.sentMessages.length, 1);
+  assert.equal(f.sentMessages[0].tabId, 1);
+  assert.equal(f.sentMessages[0].message.type, 'TOGGLE_WIDGET');
+
+  // Ignored tab -> does not send
+  f.api.settingsCache.current.ignoredDomains = ['publisher.test'];
+  f.chrome.storage.sync.get = async () => ({'adcheck-settings': {...settings, ignoredDomains: ['publisher.test']}});
+  f.listeners.command('toggle-widget');
+  await flush();
+  assert.equal(f.sentMessages.length, 1);
+
+  // Disabled -> does not send
+  f.chrome.storage.sync.get = async () => ({'adcheck-settings': {...settings, enabled: false}});
+  f.listeners.command('toggle-widget');
+  await flush();
+  assert.equal(f.sentMessages.length, 1);
 });

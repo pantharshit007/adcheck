@@ -1,6 +1,8 @@
 # AdCheck Documentation
 
-[![Install AdCheck Extension](install-button.svg)](https://ggl.link/adcheck?utm_source=github&utm_medium=page)
+<a href="https://ggl.link/adcheck?utm_source=github&utm_medium=page" target="_blank" rel="noopener noreferrer">
+  <img src="install-button.svg" alt="Install AdCheck Extension" />
+</a>
 
 Welcome to the AdCheck documentation! AdCheck is a lightweight, framework-free Manifest V3 Chrome extension designed for ad operations and developers to validate ad tag implementations on publisher websites. It provides real-time visibility into network requests, DOM elements, and custom script behaviors.
 

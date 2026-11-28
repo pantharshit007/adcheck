@@ -14,21 +14,21 @@ Incremental roadmap ordered from quick wins to larger features, with **Shadow DO
 
 ## Tier 1 — Quick Wins
 
-- [ ] **#1 — Popup version footer & unsaved-changes indicator** (`popup.html`, `src/popup.ts`)
+- [x] **#1 — Popup version footer & unsaved-changes indicator** (`popup.html`, `src/popup.ts`)
   - Show the current extension version from `chrome.runtime.getManifest().version` at the bottom of the popup.
   - Highlight **Save settings** when form inputs have unsaved edits and add `Cmd/Ctrl+S` save support.
-- [ ] **#2 — Active blocked-route banner in the widget** (`src/content.ts`)
+- [x] **#2 — Active blocked-route banner in the widget** (`src/content.ts`)
   - Show a compact indicator (e.g., *"2 routes blocked"*) when route blocking is active so stale block rules don't cause confusion while debugging.
-- [ ] **#3 — Duplicate bundle load warning** (`src/content.ts`)
+- [x] **#3 — Duplicate bundle load warning** (`src/content.ts`)
   - Surface a badge (e.g., `Loaded 2×`) when a configured bundle script is requested more than once on the same page.
-- [ ] **#4 — Expandable values & copy buttons in the widget** (`src/content.ts`)
+- [x] **#4 — Expandable values & copy buttons in the widget** (`src/content.ts`)
   - Allow expanding truncated cookie values, localStorage values, and matched bundle URLs (reusing the Window Globals `<details>` pattern).
   - Add one-click copy buttons for values, paths, attribute chips, and URLs.
-- [ ] **#5 — "Failed only" filter & collapsible groups in the widget** (`src/content.ts`)
+- [x] **#5 — "Failed only" filter & collapsible groups in the widget** (`src/content.ts`)
   - Add an `All / Failed` filter pill in the widget header and collapsible result groups for faster triage.
-- [ ] **#6 — Keyboard shortcut to toggle the widget** (`manifest.json`, `src/background.ts`, `src/content.ts`)
+- [x] **#6 — Keyboard shortcut to toggle the widget** (`manifest.json`, `src/background.ts`, `src/content.ts`)
   - Add a Chrome `commands` shortcut (e.g., `Alt+Shift+A`) to expand/collapse the widget without using the mouse.
-- [ ] **Docs & README polish** (`README.md`, `docs/`)
+- [x] **Docs & README polish** (`README.md`, `docs/`)
   - Add `target="_blank" rel="noopener noreferrer"` to the extension install button in docs and README.
   - Keep `docs/` updated as new features ship.
 

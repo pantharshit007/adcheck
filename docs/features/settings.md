@@ -15,4 +15,10 @@ AdCheck allows you to set up precise tracking for different items through the ma
   - **Bare regex** (e.g., `google|github|youtube` or `(?:google|github)\.com`): Matches **only the hostname** (case-insensitive), so words in article paths or query parameters (like `?utm_source=google`) will not accidentally ignore unrelated websites.
   - **Explicit URL regex** (`/pattern/`, `/pattern/i`, or `regex:pattern`): Tested against **both the hostname and the full-page URL** — a match against either ignores the page. Use this when you want to match specific paths or file types, such as `/example\.com\/admin/i` or `/\.xml(?:\?.*)?$/i`.
 - **Window Globals Inspector**: Safely inspect and track values from the page's `window` object. This supports deep-path access and "await bundle" dependencies to ensure data is checked only after certain scripts load.
-- **Blocked Routes**: Define network routes that AdCheck should block to simulate environments without certain scripts or network calls. This is useful for ad testing and validation.
+- **Blocked Routes**: Define network routes that AdCheck should block to simulate environments without certain scripts or network calls. This is useful for ad testing and validation. When active, the in-page widget also shows a compact blocked-routes indicator.
+
+## Popup Convenience
+
+- **Unsaved-Changes Indicator**: Editing any form field highlights the **Save settings** button and shows a reminder banner until changes are saved.
+- **Quick Save Shortcut**: Press `Cmd+S` (macOS) or `Ctrl+S` (Windows/Linux) anywhere in the popup to save immediately.
+- **Version Footer**: The current installed AdCheck version is displayed at the bottom of the popup alongside the Source and Report links.

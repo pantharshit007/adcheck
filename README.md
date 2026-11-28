@@ -1,6 +1,8 @@
 # AdCheck - Ad Tag QA & Debugging Toolkit
 
-[![Install AdCheck Extension](docs/install-button.svg)](https://ggl.link/adcheck?utm_source=github&utm_medium=readme)
+<a href="https://ggl.link/adcheck?utm_source=github&utm_medium=readme" target="_blank" rel="noopener noreferrer">
+  <img src="docs/install-button.svg" alt="Install AdCheck Extension" />
+</a>
 
 ![AdCheck Extension Overview](img/hero-image-pop-up-2.png)
 
@@ -59,8 +61,10 @@ Detailed documentation on AdCheck's features and capabilities is available on ou
 ## Usage
 
 - **Global Toggle**: Use the main toggle in the popup to enable or disable AdCheck globally.
+- **Keyboard Shortcut**: Press `Alt+Shift+A` (customizable at `chrome://extensions/shortcuts`) to expand or collapse the in-page widget without using the mouse.
+- **Quick Save**: Press `Cmd+S` (macOS) or `Ctrl+S` (Windows/Linux) inside the popup to save configuration edits immediately.
 - **Site Specifics**: Open the "Current site override" section to configure custom behaviors for a specific hostname.
-- **Allow User Scripts**: For inline script overrides to function, ensure "Allow access to user scripts" is enabled in the extension details page in Chrome.
+- **Allow User Scripts**: For inline script overrides and window global inspection to function, ensure "Allow access to user scripts" is enabled in the extension details page in Chrome.
 
 ## License
 

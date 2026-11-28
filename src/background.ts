@@ -142,6 +142,37 @@
     return true;
   });
 
+  chrome.commands?.onCommand?.addListener((command) => {
+    if (command === "toggle-widget") {
+      void handleToggleWidgetCommand();
+    }
+  });
+
+  async function handleToggleWidgetCommand(): Promise<void> {
+    const settings = await ensureSettings();
+    if (!settings.enabled) {
+      return;
+    }
+
+    const [activeTab] = await chrome.tabs.query({ active: true, currentWindow: true });
+    if (typeof activeTab?.id !== "number") {
+      return;
+    }
+
+    const page = parsePageUrl(activeTab.url);
+    if (!page || isIgnoredPage(page, settings)) {
+      return;
+    }
+
+    try {
+      await chrome.tabs.sendMessage(activeTab.id, {
+        type: "TOGGLE_WIDGET"
+      } satisfies RuntimeMessage);
+    } catch {
+      // Ignore tabs without an active content script.
+    }
+  }
+
 	async function initialize(): Promise<void> {
 		await ensureSettings();
 
