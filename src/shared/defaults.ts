@@ -4,6 +4,16 @@ namespace AdCheckShared {
 	export const STORAGE_KEY = "adcheck-settings";
 	export const SITE_OVERRIDE_STORAGE_KEY = "adcheck-site-overrides";
 	export const SITE_PICK_SELECTION_PREFIX = "adcheck-site-pick-selection:";
+	export const WIDGET_COLLAPSED_GROUPS_STORAGE_KEY = "adcheck-widget-collapsed-groups";
+	export const WIDGET_GROUP_KEYS = [
+		"bundles",
+		"domIds",
+		"classNames",
+		"attributes",
+		"cookies",
+		"localStorageKeys",
+		"windowGlobals",
+	] as const;
 	export const TAB_STATE_PREFIX = "adcheck-tab-state:";
 	export const MAX_NETWORK_HISTORY = 200;
 	export const DEFAULT_WAIT_MS = 5000;
@@ -335,6 +345,22 @@ namespace AdCheckShared {
 
 	export function sitePickSelectionStorageKey(hostname: string): string {
 		return `${SITE_PICK_SELECTION_PREFIX}${hostname.trim().toLowerCase()}`;
+	}
+
+	export function normalizeCollapsedGroups(value: unknown): string[] {
+		if (!Array.isArray(value)) {
+			return [];
+		}
+
+		const validKeys = new Set<string>(WIDGET_GROUP_KEYS);
+		const unique = new Set<string>();
+		for (const item of value) {
+			if (typeof item === "string" && validKeys.has(item)) {
+				unique.add(item);
+			}
+		}
+
+		return Array.from(unique);
 	}
 
 	export function normalizeWindowGlobals(

@@ -1090,6 +1090,63 @@
     cursor: not-allowed;
 }
 
+.adcheck-popup-shortcut {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    color: var(--adcheck-ink-soft);
+    font-size: 11px;
+    line-height: 1.3;
+}
+
+.adcheck-popup-shortcut.is-hidden {
+    display: none;
+}
+
+.adcheck-popup-shortcut-title {
+    flex-shrink: 0;
+    font-size: 11px;
+    font-weight: 700;
+    color: inherit;
+}
+
+.adcheck-popup-shortcut-key {
+    display: inline-flex;
+    align-items: center;
+    padding: 1px 6px;
+    border-radius: 5px;
+    border: 1px solid rgba(18, 33, 45, 0.14);
+    background: rgba(255, 255, 255, 0.85);
+    color: var(--adcheck-ink);
+    font-family: "SF Mono", "Fira Code", "Cascadia Code", ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 10px;
+    font-weight: 700;
+    line-height: 1.4;
+}
+
+.adcheck-popup-shortcut-key.is-unset {
+    border-style: dashed;
+    background: transparent;
+    color: var(--adcheck-ink-soft);
+    font-family: var(--adcheck-font-body);
+    font-weight: 600;
+}
+
+.adcheck-popup-shortcut-btn {
+    border: none;
+    background: transparent;
+    padding: 0 2px;
+    color: var(--adcheck-accent);
+    font: inherit;
+    font-size: 11px;
+    font-weight: 700;
+    cursor: pointer;
+}
+
+.adcheck-popup-shortcut-btn:hover {
+    text-decoration: underline;
+}
+
 .adcheck-toggle-mini-label {
     font-size: 12px;
     font-weight: 700;

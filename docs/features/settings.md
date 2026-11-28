@@ -21,4 +21,5 @@ AdCheck allows you to set up precise tracking for different items through the ma
 
 - **Unsaved-Changes Indicator**: Editing any form field highlights the **Save settings** button and shows a reminder banner until changes are saved.
 - **Quick Save Shortcut**: Press `Cmd+S` (macOS) or `Ctrl+S` (Windows/Linux) anywhere in the popup to save immediately.
-- **Version Footer**: The current installed AdCheck version is displayed at the bottom of the popup alongside the Source and Report links.
+- **Toggle Shortcut**: Shows your current widget toggle shortcut (default `Alt+Shift+A` / `⌥⇧A` on macOS) with a one-click **Change** button that opens `chrome://extensions/shortcuts`.
+- **Version Footer**: The current installed AdCheck version is displayed at the bottom of the popup alongside the Report link.

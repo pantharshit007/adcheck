@@ -169,6 +169,7 @@ declare namespace AdCheckShared {
       | "SYNC_BLOCKED_ROUTE_RULES"
       | "GET_TAB_BLOCKED_ROUTES_COUNT"
       | "BLOCKED_ROUTES_UPDATED"
+      | "GET_WIDGET_SHORTCUT"
       | "TOGGLE_WIDGET";
     allPass?: boolean;
     installedCount?: number;

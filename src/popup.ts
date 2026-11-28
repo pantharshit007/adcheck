@@ -31,6 +31,13 @@
 	const ignoreSiteControl = document.getElementById("ignoreSiteControl") as HTMLLabelElement | null;
 	const ignoreSiteToggle = document.getElementById("ignoreSiteToggle") as HTMLInputElement | null;
 	const ignoreSiteLabel = document.getElementById("ignoreSiteLabel") as HTMLSpanElement | null;
+	const widgetShortcutControl = document.getElementById(
+		"widgetShortcutControl",
+	) as HTMLDivElement | null;
+	const widgetShortcutKey = document.getElementById("widgetShortcutKey") as HTMLElement | null;
+	const changeShortcutButton = document.getElementById(
+		"changeShortcutButton",
+	) as HTMLButtonElement | null;
 	const statusMessage = document.getElementById("statusMessage") as HTMLParagraphElement | null;
 	const popupStateLabel = document.getElementById("popupStateLabel") as HTMLParagraphElement | null;
 	const importExportInput = document.getElementById(
@@ -149,8 +156,17 @@
 		setSiteOverrideEditorVisible(false);
 		updateDevBuildRibbon();
 		renderPopupVersion();
+		void renderWidgetShortcut();
 		await initializeSiteOverridePanel();
 		renderIgnoreSiteControl(settings);
+
+		changeShortcutButton?.addEventListener("click", () => {
+			void chrome.tabs
+				.create({ url: "chrome://extensions/shortcuts" })
+				.catch(() => {
+					showStatus("Open chrome://extensions/shortcuts to edit shortcuts.");
+				});
+		});
 
 		saveButton.addEventListener("click", () => {
 			void saveSettings();
@@ -297,6 +313,51 @@
 		popupVersion.textContent = `v${version}`;
 		popupVersion.classList.remove("is-hidden");
 		popupVersionDivider?.classList.remove("is-hidden");
+	}
+
+	async function renderWidgetShortcut(): Promise<void> {
+		if (!widgetShortcutControl || !widgetShortcutKey) {
+			return;
+		}
+
+		let shortcut = "";
+		let supported = false;
+		try {
+			if (typeof chrome.commands?.getAll === "function") {
+				const commands = await chrome.commands.getAll();
+				const toggleCommand = commands.find((command) => command.name === "toggle-widget");
+				shortcut = toggleCommand?.shortcut?.trim() ?? "";
+				supported = true;
+			}
+		} catch {
+			// Fall back to asking the background service worker.
+		}
+
+		if (!supported) {
+			try {
+				const response = (await chrome.runtime.sendMessage({
+					type: "GET_WIDGET_SHORTCUT",
+				} satisfies AdCheckShared.RuntimeMessage)) as { ok?: boolean; shortcut?: string } | undefined;
+				if (response?.ok) {
+					shortcut = response.shortcut?.trim() ?? "";
+					supported = true;
+				}
+			} catch {
+				// Leave control hidden if commands API is unavailable.
+			}
+		}
+
+		if (!supported) {
+			widgetShortcutControl.classList.add("is-hidden");
+			return;
+		}
+
+		widgetShortcutControl.classList.remove("is-hidden");
+		widgetShortcutKey.textContent = shortcut || "Not set";
+		widgetShortcutKey.classList.toggle("is-unset", !shortcut);
+		if (changeShortcutButton) {
+			changeShortcutButton.textContent = shortcut ? "Change" : "Set shortcut";
+		}
 	}
 
 	function setSavedSettingsSnapshot(settings: Settings): void {

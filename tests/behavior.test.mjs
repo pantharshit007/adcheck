@@ -17,8 +17,8 @@ function fixture(kind = 'background') {
   const timers = new Map(); let timerId = 0; const microtasks = [];
   const chrome = {
     runtime: {onInstalled: event('installed'), onMessage: event('message'), getManifest: () => ({version: '1.3.0'})},
-    commands: {onCommand: event('command')},
-    storage: {onChanged: event('settings'), sync: {get: async () => ({}), set: async () => {}}, session: {get: async () => ({}), set: async () => {writes++;}, remove: async () => {}}},
+    commands: {onCommand: event('command'), getAll: async () => [{name: 'toggle-widget', shortcut: '⌥⇧A'}]},
+    storage: {onChanged: event('settings'), sync: {get: async () => ({}), set: async () => {}}, local: {get: async () => ({}), set: async () => {}, remove: async () => {}}, session: {get: async () => ({}), set: async () => {writes++;}, remove: async () => {}}},
     tabs: {onActivated: event('activated'), onUpdated: event('updated'), onRemoved: event('removed'), query: async () => [{id: 1, url: 'https://publisher.test/'}], sendMessage: async (tabId, message) => {notifications++; sentMessages.push({tabId, message});}},
     webRequest: {onBeforeRequest: event('before'), onCompleted: event('completed'), onErrorOccurred: event('error')},
     action: {setBadgeText: async () => {}, setBadgeBackgroundColor: async () => {}, setIcon: async () => {}},
@@ -34,7 +34,7 @@ function fixture(kind = 'background') {
   evaluate(context, 'src/shared/defaults.ts');
   if (kind === 'background') evaluate(context, 'src/background.ts', 'settingsCache, getTabState, pendingRequests, syncBlockedRouteRules, ensureSettings, getInstalledBlockedCountForTab, getSyncError: () => blockingSyncError, unready: () => {trackingReady = false;}, ready: () => {trackingReady = true; for (const event of earlyEvents.splice(0)) event();}, getStatus: () => blockingStatus, earlyEventCount: () => earlyEvents.length');
   else if (kind === 'popup') evaluate(context, 'src/popup.ts', 'parseBackup');
-  else evaluate(context, 'src/content.ts', 'state, copyPayloads, buildSnapshot, buildBundleResults, buildWindowGlobalResults, runChecks, applySettings, persistCollapsedState, executeOverrideScriptsInOrder, teardownSiteOverride, tryApplySiteOverride, getActiveBlockedRouteCount, renderGroup, renderResult, renderWindowGlobalsGroup, renderDuplicateBundleBadge, copyToClipboard');
+  else evaluate(context, 'src/content.ts', 'state, copyPayloads, buildSnapshot, buildBundleResults, buildWindowGlobalResults, runChecks, applySettings, persistCollapsedState, loadCollapsedGroups, persistCollapsedGroups, executeOverrideScriptsInOrder, teardownSiteOverride, tryApplySiteOverride, getActiveBlockedRouteCount, renderGroup, renderResult, renderWindowGlobalsGroup, renderDuplicateBundleBadge, copyToClipboard');
   if (kind === "background") context.api.ready();
   return {context, chrome, warnings, listeners, microtasks, api: context.api, shared: context.AdCheckShared, timers, rules: () => rules, writes: () => writes, notifications: () => notifications, sentMessages};
 }
@@ -533,6 +533,32 @@ test('two consecutive failed widget toggles roll back to the last persisted coll
   assert.equal(f.api.state.settings.widgetCollapsed, false);
 });
 
+test('collapsed widget groups normalize, persist to local storage, and roll back on failure', async () => {
+  const f = fixture('content');
+  assert.deepEqual(
+    JSON.parse(JSON.stringify(f.shared.normalizeCollapsedGroups(['cookies', 'cookies', 'invalid', 42, 'bundles']))),
+    ['cookies', 'bundles']
+  );
+
+  let saved = null;
+  f.chrome.storage.local.set = async values => { saved = values[f.shared.WIDGET_COLLAPSED_GROUPS_STORAGE_KEY]; };
+  f.chrome.storage.local.get = async () => ({[f.shared.WIDGET_COLLAPSED_GROUPS_STORAGE_KEY]: saved});
+
+  await f.api.persistCollapsedGroups(['cookies', 'bundles']);
+  assert.deepEqual([...saved], ['cookies', 'bundles']);
+  assert.deepEqual([...(await f.api.loadCollapsedGroups())], ['cookies', 'bundles']);
+
+  // Consecutive failed writes roll back to the last persisted set
+  const rejectors = [];
+  f.chrome.storage.local.set = () => new Promise((_, reject) => { rejectors.push(reject); });
+  const p1 = f.api.persistCollapsedGroups(['cookies']);
+  const p2 = f.api.persistCollapsedGroups([]);
+  rejectors[0](Error('storage error'));
+  rejectors[1](Error('storage error'));
+  await Promise.all([p1, p2]);
+  assert.deepEqual([...f.api.state.collapsedGroups].sort(), ['bundles', 'cookies']);
+});
+
 test('expandable values preserve open state, exact copy payloads, failed-only filter, and collapsible groups', () => {
   const f = fixture('content');
   const longCookie = 'line1\r\n' + 'x'.repeat(80);
@@ -605,4 +631,16 @@ test('toggle-widget keyboard command notifies active non-ignored tab only when e
   f.listeners.command('toggle-widget');
   await flush();
   assert.equal(f.sentMessages.length, 1);
+
+  // GET_WIDGET_SHORTCUT returns the active Chrome command shortcut (or empty string if unset)
+  const shortcutResponse = await new Promise(resolve => {
+    f.listeners.message({type: 'GET_WIDGET_SHORTCUT'}, {}, resolve);
+  });
+  assert.deepEqual(JSON.parse(JSON.stringify(shortcutResponse)), {ok: true, shortcut: '⌥⇧A'});
+
+  f.chrome.commands.getAll = async () => [{name: 'toggle-widget', shortcut: ''}];
+  const unsetResponse = await new Promise(resolve => {
+    f.listeners.message({type: 'GET_WIDGET_SHORTCUT'}, {}, resolve);
+  });
+  assert.deepEqual(JSON.parse(JSON.stringify(unsetResponse)), {ok: true, shortcut: ''});
 });

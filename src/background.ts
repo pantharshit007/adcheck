@@ -173,6 +173,16 @@
     }
   }
 
+  async function getWidgetShortcut(): Promise<string> {
+    try {
+      const commands = await chrome.commands?.getAll?.();
+      const toggleCommand = commands?.find((command) => command.name === "toggle-widget");
+      return toggleCommand?.shortcut?.trim() ?? "";
+    } catch {
+      return "";
+    }
+  }
+
 	async function initialize(): Promise<void> {
 		await ensureSettings();
 
@@ -290,6 +300,11 @@
       }
       return { ok: true, installedCount: getInstalledBlockedCountForTab(tabId) };
     }
+		case "GET_WIDGET_SHORTCUT":
+      return {
+        ok: true,
+        shortcut: await getWidgetShortcut()
+      };
 		case "EXECUTE_SITE_OVERRIDE_SCRIPT": {
         const tabId = sender.tab?.id;
         const hasInlineCode = typeof message.scriptCode === "string" && message.scriptCode.trim().length > 0;

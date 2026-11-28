@@ -61,7 +61,7 @@ Detailed documentation on AdCheck's features and capabilities is available on ou
 ## Usage
 
 - **Global Toggle**: Use the main toggle in the popup to enable or disable AdCheck globally.
-- **Keyboard Shortcut**: Press `Alt+Shift+A` (customizable at `chrome://extensions/shortcuts`) to expand or collapse the in-page widget without using the mouse.
+- **Keyboard Shortcut**: Press `Alt+Shift+A` (`⌥⇧A` on macOS) to expand or collapse the in-page widget without using the mouse. View or customize it from the **Toggle shortcut** link in the popup (opens `chrome://extensions/shortcuts`).
 - **Quick Save**: Press `Cmd+S` (macOS) or `Ctrl+S` (Windows/Linux) inside the popup to save configuration edits immediately.
 - **Site Specifics**: Open the "Current site override" section to configure custom behaviors for a specific hostname.
 - **Allow User Scripts**: For inline script overrides and window global inspection to function, ensure "Allow access to user scripts" is enabled in the extension details page in Chrome.

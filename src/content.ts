@@ -91,6 +91,7 @@
 		copyFeedback: Map<string, "copied" | "failed">;
 		installedBlockedRoutesCount: number;
 		lastBlockedBannerKey: string;
+		widgetShortcut: string;
 	} = {
 		settings: AdCheckShared.cloneDefaultSettings(),
 		snapshot: createEmptySnapshot(),
@@ -122,6 +123,7 @@
 		copyFeedback: new Map<string, "copied" | "failed">(),
 		installedBlockedRoutesCount: 0,
 		lastBlockedBannerKey: "",
+		widgetShortcut: "",
 	};
 
 	const copyPayloads = new Map<string, string>();
@@ -171,7 +173,12 @@
 		});
 
 		await syncSiteOverride();
-		const settings = await loadSettings();
+		const [settings, collapsedGroups] = await Promise.all([
+			loadSettings(),
+			loadCollapsedGroups(),
+		]);
+		lastPersistedCollapsedGroups = [...collapsedGroups];
+		state.collapsedGroups = new Set(collapsedGroups);
 
 		// The Navigation API also sees URL changes made by the page's History API.
 		pageWindow.navigation?.addEventListener("currententrychange", () => {
@@ -194,6 +201,16 @@
 
 			if (areaName === "local" && changes[AdCheckShared.SITE_OVERRIDE_STORAGE_KEY]) {
 				void syncSiteOverride();
+			}
+
+			if (areaName === "local" && changes[AdCheckShared.WIDGET_COLLAPSED_GROUPS_STORAGE_KEY]) {
+				const nextGroups = AdCheckShared.normalizeCollapsedGroups(
+					changes[AdCheckShared.WIDGET_COLLAPSED_GROUPS_STORAGE_KEY].newValue,
+				);
+				lastPersistedCollapsedGroupsGeneration = ++collapsedGroupsPersistGeneration;
+				lastPersistedCollapsedGroups = [...nextGroups];
+				state.collapsedGroups = new Set(nextGroups);
+				renderWidget();
 			}
 		});
 	}
@@ -671,7 +688,21 @@
 
 		ensureWidget();
 		void refreshInstalledBlockedRoutesCount();
+		void refreshWidgetShortcut();
 		await runChecks(true);
+	}
+
+	async function refreshWidgetShortcut(): Promise<void> {
+		const response = await sendMessage<{ ok?: boolean; shortcut?: string }>({
+			type: "GET_WIDGET_SHORTCUT",
+		});
+		if (response?.ok && typeof response.shortcut === "string") {
+			const nextShortcut = response.shortcut.trim();
+			if (state.widgetShortcut !== nextShortcut) {
+				state.widgetShortcut = nextShortcut;
+				renderWidget();
+			}
+		}
 	}
 
 	async function refreshInstalledBlockedRoutesCount(): Promise<void> {
@@ -1418,7 +1449,7 @@
 		const container = document.createElement("div");
 		container.innerHTML = `
       <div class="adcheck-widget">
-        <button class="adcheck-pull-tab" id="adcheckToggleTab" type="button" aria-label="Show or hide AdCheck" title="Show or hide AdCheck (Alt+Shift+A)">
+        <button class="adcheck-pull-tab" id="adcheckToggleTab" type="button" aria-label="Show or hide AdCheck" title="Show or hide AdCheck">
           <span>Open</span>
         </button>
         <div class="adcheck-widget-shell">
@@ -1496,11 +1527,11 @@
 		state.lastRenderSignature = "";
 		state.deadlineAt = null;
 		state.filterMode = "all";
-		state.collapsedGroups.clear();
 		state.openDisclosures.clear();
 		state.copyFeedback.clear();
 		state.installedBlockedRoutesCount = 0;
 		state.lastBlockedBannerKey = "";
+		state.widgetShortcut = "";
 		for (const timer of copyResetTimers.values()) {
 			window.clearTimeout(timer);
 		}
@@ -1563,6 +1594,7 @@
 			filterMode: state.filterMode,
 			collapsedGroups: collapsedGroupsList,
 			activeBlockedCount,
+			widgetShortcut: state.widgetShortcut,
 			hints: state.rowHints,
 			snapshot: {
 				bundles: state.snapshot.bundles,
@@ -1608,7 +1640,8 @@
 		const widget = state.shadowRoot.querySelector<HTMLElement>(".adcheck-widget");
 		const results = state.shadowRoot.querySelector<HTMLElement>("#adcheckResults");
 		const badge = state.shadowRoot.querySelector<HTMLElement>("#adcheckStatusBadge");
-		const toggleLabel = state.shadowRoot.querySelector<HTMLElement>("#adcheckToggleTab span");
+		const toggleTab = state.shadowRoot.querySelector<HTMLButtonElement>("#adcheckToggleTab");
+		const toggleLabel = toggleTab?.querySelector<HTMLElement>("span") ?? null;
 		const themeButton = state.shadowRoot.querySelector<HTMLButtonElement>("#adcheckThemeToggleButton");
 		const blockedBanner = state.shadowRoot.querySelector<HTMLElement>("#adcheckBlockedBanner");
 		const allFilterBtn = state.shadowRoot.querySelector<HTMLButtonElement>('[data-filter-mode="all"]');
@@ -1666,6 +1699,11 @@
 			badge.textContent = `${passing}/${total} clear`;
 			badge.classList.toggle("is-all-pass", allPass);
 			void updateActionSuccessState(allPass);
+		}
+		if (toggleTab) {
+			toggleTab.title = state.widgetShortcut
+				? `Show or hide AdCheck (${state.widgetShortcut})`
+				: "Show or hide AdCheck";
 		}
 		if (toggleLabel) {
 			toggleLabel.textContent = state.settings.widgetCollapsed ? "Open" : "Hide";
@@ -2005,12 +2043,13 @@
 				if (!groupKey) {
 					return;
 				}
-				if (state.collapsedGroups.has(groupKey)) {
-					state.collapsedGroups.delete(groupKey);
+				const next = new Set(state.collapsedGroups);
+				if (next.has(groupKey)) {
+					next.delete(groupKey);
 				} else {
-					state.collapsedGroups.add(groupKey);
+					next.add(groupKey);
 				}
-				renderWidget();
+				void persistCollapsedGroups(Array.from(next));
 			});
 		}
 
@@ -2523,6 +2562,48 @@
 				renderWidget();
 			}
 		}, 2000);
+	}
+
+	let collapsedGroupsPersistGeneration = 0;
+	let lastPersistedCollapsedGroupsGeneration = 0;
+	let lastPersistedCollapsedGroups: string[] = [];
+
+	async function loadCollapsedGroups(): Promise<string[]> {
+		try {
+			const result = await chrome.storage.local.get(AdCheckShared.WIDGET_COLLAPSED_GROUPS_STORAGE_KEY);
+			return AdCheckShared.normalizeCollapsedGroups(
+				result[AdCheckShared.WIDGET_COLLAPSED_GROUPS_STORAGE_KEY],
+			);
+		} catch {
+			return [];
+		}
+	}
+
+	async function persistCollapsedGroups(nextGroups: string[]): Promise<void> {
+		const normalized = AdCheckShared.normalizeCollapsedGroups(nextGroups);
+		const generation = ++collapsedGroupsPersistGeneration;
+		state.collapsedGroups = new Set(normalized);
+		renderWidget();
+
+		try {
+			await chrome.storage.local.set({
+				[AdCheckShared.WIDGET_COLLAPSED_GROUPS_STORAGE_KEY]: normalized,
+			});
+			if (generation >= lastPersistedCollapsedGroupsGeneration) {
+				lastPersistedCollapsedGroupsGeneration = generation;
+				lastPersistedCollapsedGroups = [...normalized];
+			}
+		} catch (error: unknown) {
+			if (generation === collapsedGroupsPersistGeneration) {
+				state.collapsedGroups = new Set(lastPersistedCollapsedGroups);
+				renderWidget();
+			}
+			if (isExtensionContextInvalidatedError(error)) {
+				return;
+			}
+
+			console.warn("AdCheck could not save collapsed widget groups:", error);
+		}
 	}
 
 	let collapsedPersistGeneration = 0;
