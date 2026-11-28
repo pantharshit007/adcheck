@@ -16,6 +16,7 @@ Detailed documentation on AdCheck's features and capabilities is available on ou
 - [Side Panel Widget](docs/features/widget.md)
 - [Configuration Settings](docs/features/settings.md)
 - [Site Overrides & Global Actions](docs/features/site-overrides.md)
+- [Changelog](CHANGELOG.md)
 
 ## Tech Stack
 

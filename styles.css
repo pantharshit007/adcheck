@@ -1002,7 +1002,7 @@
 
 .adcheck-popup-shell {
     position: relative;
-    overflow: hidden;
+    overflow: clip;
     border: 1px solid rgba(255, 200, 195, 0.65);
     border-radius: 22px;
     background:
@@ -1202,27 +1202,42 @@
     padding: 12px 20px 14px;
     border-top: 1px solid rgba(192, 57, 43, 0.08);
     background: rgba(255, 250, 249, 0.92);
-    backdrop-filter: blur(8px);
-    position: sticky;
-    bottom: 0;
-    z-index: 3;
 }
 
-.adcheck-unsaved-hint {
-    margin: 0;
-    padding: 5px 10px;
-    border-radius: 8px;
-    border: 1px solid rgba(176, 106, 16, 0.24);
-    background: rgba(176, 106, 16, 0.09);
+.adcheck-unsaved-banner {
+    position: sticky;
+    bottom: 0;
+    z-index: 10;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 10px 16px;
+    border-top: 1px solid rgba(176, 106, 16, 0.28);
+    background: rgba(255, 246, 232, 0.97);
+    backdrop-filter: blur(10px);
+    box-shadow: 0 -8px 20px rgba(80, 10, 10, 0.12);
+}
+
+.adcheck-unsaved-banner.is-hidden {
+    display: none;
+}
+
+.adcheck-unsaved-banner-text {
     color: var(--adcheck-warning);
     font-size: 11px;
     font-weight: 700;
     line-height: 1.35;
-    text-align: center;
 }
 
-.adcheck-unsaved-hint.is-hidden {
-    display: none;
+.adcheck-unsaved-save-btn {
+    min-height: 28px;
+    padding: 0 12px;
+    border-radius: 8px;
+    font-size: 11px;
+    font-weight: 700;
+    flex-shrink: 0;
+    box-shadow: 0 4px 10px var(--adcheck-glow);
 }
 
 .adcheck-button-primary.is-dirty {

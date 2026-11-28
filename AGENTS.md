@@ -24,6 +24,7 @@ Current stack:
 - `styles.css`: popup and in-page widget styling
 - `popup.html`: popup markup
 - `TODO.md`: deferred work and backlog notes
+- `CHANGELOG.md`: release history starting from v1.3.0
 - `dist/`: unpacked extension build output
 
 ## Build And Validation
@@ -36,7 +37,7 @@ Use these commands from the repo root:
 
 When making code changes, prefer running `npm run typecheck` and `npm run build` before finishing.
 
-For new changes/feature/bug-fix make sure to bump the package version in package and manifest.json in PR.
+For new changes/feature/bug-fix make sure to bump the package version in `package.json` and `manifest.json` and update `CHANGELOG.md` in the PR.
 
 ## Working Conventions
 

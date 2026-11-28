@@ -17,9 +17,15 @@
 
 	const formRoot = document.getElementById("settingsForm") as HTMLDivElement | null;
 	const saveButton = document.getElementById("saveButton") as HTMLButtonElement | null;
+	const unsavedChangesBanner = document.getElementById(
+		"unsavedChangesBanner",
+	) as HTMLDivElement | null;
 	const unsavedChangesHint = document.getElementById(
 		"unsavedChangesHint",
-	) as HTMLParagraphElement | null;
+	) as HTMLSpanElement | null;
+	const unsavedSaveButton = document.getElementById(
+		"unsavedSaveButton",
+	) as HTMLButtonElement | null;
 	const popupVersion = document.getElementById("popupVersion") as HTMLSpanElement | null;
 	const popupVersionDivider = document.getElementById(
 		"popupVersionDivider",
@@ -169,6 +175,10 @@
 		});
 
 		saveButton.addEventListener("click", () => {
+			void saveSettings();
+		});
+
+		unsavedSaveButton?.addEventListener("click", () => {
 			void saveSettings();
 		});
 
@@ -383,8 +393,10 @@
 		saveButton.dataset.dirty = dirty ? "true" : "false";
 		saveButton.textContent = dirty ? "Save settings •" : "Save settings";
 
+		if (unsavedChangesBanner) {
+			unsavedChangesBanner.classList.toggle("is-hidden", !dirty);
+		}
 		if (unsavedChangesHint) {
-			unsavedChangesHint.classList.toggle("is-hidden", !dirty);
 			const isMac = /mac/i.test(navigator.platform || navigator.userAgent);
 			unsavedChangesHint.textContent = dirty
 				? `Unsaved changes · Press ${isMac ? "⌘S" : "Ctrl+S"} to save`

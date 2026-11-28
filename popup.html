@@ -51,7 +51,6 @@
 				<section class="adcheck-popup-form" id="settingsForm"></section>
 
 				<section class="adcheck-popup-toolbar">
-					<p class="adcheck-unsaved-hint is-hidden" id="unsavedChangesHint" role="status"></p>
 					<div class="adcheck-popup-actions adcheck-popup-actions-top">
 						<button
 							class="adcheck-button adcheck-button-secondary adcheck-button-compact"
@@ -284,6 +283,17 @@
 						<span class="adcheck-popup-meta-divider is-hidden" id="popupVersionDivider" aria-hidden="true">·</span>
 						<span class="adcheck-popup-version is-hidden" id="popupVersion"></span>
 					</div>
+				</div>
+
+				<div class="adcheck-unsaved-banner is-hidden" id="unsavedChangesBanner" role="status">
+					<span class="adcheck-unsaved-banner-text" id="unsavedChangesHint"></span>
+					<button
+						class="adcheck-button adcheck-button-primary adcheck-unsaved-save-btn"
+						id="unsavedSaveButton"
+						type="button"
+					>
+						Save
+					</button>
 				</div>
 			</section>
 		</main>
