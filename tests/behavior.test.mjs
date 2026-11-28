@@ -32,7 +32,7 @@ function fixture(kind = 'background') {
   const warnings = [];
   const context = vm.createContext({chrome, console: {...console, warn: (...args) => warnings.push(args)}, URL, queueMicrotask(fn) {microtasks.push(fn);}, navigator: {userAgent: 'Chrome/140'}, self: {importScripts() {}}, setTimeout(fn) {timers.set(++timerId, fn); return timerId;}, clearTimeout(id) {timers.delete(id);}, window: {__ADCHECK_BOOTSTRAPPED__: true, location: {hostname: 'publisher.test', href: 'https://publisher.test/'}}, document: {cookie: '', getElementById: () => null, querySelector: selector => {if(selector === '[') throw Error('Invalid selector');return null;}, querySelectorAll: () => []}});
   evaluate(context, 'src/shared/defaults.ts');
-  if (kind === 'background') evaluate(context, 'src/background.ts', 'settingsCache, getTabState, pendingRequests, syncBlockedRouteRules, ensureSettings, getInstalledBlockedCountForTab, unready: () => {trackingReady = false;}, ready: () => {trackingReady = true; for (const event of earlyEvents.splice(0)) event();}, getStatus: () => blockingStatus, earlyEventCount: () => earlyEvents.length');
+  if (kind === 'background') evaluate(context, 'src/background.ts', 'settingsCache, getTabState, pendingRequests, syncBlockedRouteRules, ensureSettings, getInstalledBlockedCountForTab, getSyncError: () => blockingSyncError, unready: () => {trackingReady = false;}, ready: () => {trackingReady = true; for (const event of earlyEvents.splice(0)) event();}, getStatus: () => blockingStatus, earlyEventCount: () => earlyEvents.length');
   else if (kind === 'popup') evaluate(context, 'src/popup.ts', 'parseBackup');
   else evaluate(context, 'src/content.ts', 'state, copyPayloads, buildSnapshot, buildBundleResults, buildWindowGlobalResults, runChecks, applySettings, persistCollapsedState, executeOverrideScriptsInOrder, teardownSiteOverride, tryApplySiteOverride, getActiveBlockedRouteCount, renderGroup, renderResult, renderWindowGlobalsGroup, renderDuplicateBundleBadge, copyToClipboard');
   if (kind === "background") context.api.ready();
@@ -484,13 +484,15 @@ test('installed blocked routes count excludes rejected regex rules, ignores tabs
   await b.api.syncBlockedRouteRules();
   assert.equal(b.api.getInstalledBlockedCountForTab(1), 1);
 
-  // If a subsequent updateSessionRules call rejects while disabling blocking, Chrome retains the existing 1 rule
+  // If a subsequent updateSessionRules call rejects while disabling blocking (even with all routes deleted),
+  // Chrome retains the existing 1 rule and reports syncError
   const origUpdate = b.chrome.declarativeNetRequest.updateSessionRules;
   b.chrome.declarativeNetRequest.updateSessionRules = async () => { throw Error('DNR busy'); };
   b.api.settingsCache.current.blockedRoutesEnabled = false;
+  b.api.settingsCache.current.blockedRoutes = [];
   await b.api.syncBlockedRouteRules();
   assert.equal(b.api.getInstalledBlockedCountForTab(1), 1);
-  assert.match(b.api.getStatus()[1].message, /Removal failed/);
+  assert.match(b.api.getSyncError(), /DNR busy/);
   b.chrome.declarativeNetRequest.updateSessionRules = origUpdate;
   b.api.settingsCache.current.blockedRoutesEnabled = true;
 

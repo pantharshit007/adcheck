@@ -1515,8 +1515,21 @@
       if (popupState.currentSettings) popupState.currentSettings.blockedRoutesEnabled = enabled;
       popupState.savedSettings.blockedRoutesEnabled = enabled;
       popupState.savedSettingsSnapshot = serializeSettings(popupState.savedSettings);
-      await refreshBlockingStatus();
-      showStatus(enabled ? "Route blocking turned on." : "Route blocking turned off. Nothing is blocked.");
+      const syncResult = await refreshBlockingStatus();
+      if (enabled) {
+        showStatus(
+          syncResult?.syncError
+            ? "Route blocking turned on, but Chrome could not update rules."
+            : "Route blocking turned on.",
+        );
+      } else if (syncResult?.syncError || (syncResult?.installedCount ?? 0) > 0) {
+        const remaining = syncResult?.installedCount ?? 0;
+        showStatus(
+          `Route blocking turned off, but Chrome still has ${remaining} active ${remaining === 1 ? "rule" : "rules"}.`,
+        );
+      } else {
+        showStatus("Route blocking turned off. Nothing is blocked.");
+      }
     } catch (error: unknown) {
       toggle.checked = !enabled;
       showStatus(isExtensionContextInvalidatedError(error) ? "Extension reloaded. Reopen the popup." : "Could not change route blocking. Try again.");
@@ -1526,12 +1539,16 @@
     }
   }
 
-  async function refreshBlockingStatus(): Promise<void> {
+  async function refreshBlockingStatus(): Promise<{ installedCount: number; syncError: string } | null> {
     try {
-      const response = await chrome.runtime.sendMessage({type: "SYNC_BLOCKED_ROUTE_RULES"}) as {installedCount?: number; statuses?: {value: string; state: string; message: string}[]};
+      const response = await chrome.runtime.sendMessage({type: "SYNC_BLOCKED_ROUTE_RULES"}) as {installedCount?: number; syncError?: string; statuses?: {value: string; state: string; message: string}[]};
       const summary = document.getElementById("blockingStatus");
       const installed = response.installedCount ?? 0;
-      if (summary) summary.textContent = `${installed} ${installed === 1 ? "rule" : "rules"} active in Chrome.`;
+      const syncError = response.syncError ?? "";
+      if (summary) {
+        const baseText = `${installed} ${installed === 1 ? "rule" : "rules"} active in Chrome.`;
+        summary.textContent = syncError ? `${baseText} Sync failed: ${syncError}` : baseText;
+      }
       const labels: Record<string, string> = {installed: "Active", saved: "Saved", disabled: "Off", invalid: "Invalid", "omitted-due-to-limit": "Skipped"};
       for (const row of Array.from(document.querySelectorAll<HTMLElement>("[data-blocked-route-row]"))) {
         const value = row.querySelector<HTMLInputElement>("[data-blocked-route-value]")?.value.trim();
@@ -1540,7 +1557,12 @@
         if (label && status) { label.textContent = `${labels[status.state] ?? status.state}: ${status.message}`; label.dataset.state = status.state; }
         else if (label && !value) label.textContent = "";
       }
-    } catch { const summary = document.getElementById("blockingStatus"); if (summary) summary.textContent = "Could not verify installed blocking rules."; }
+      return { installedCount: installed, syncError };
+    } catch {
+      const summary = document.getElementById("blockingStatus");
+      if (summary) summary.textContent = "Could not verify installed blocking rules.";
+      return null;
+    }
   }
 
 	function persistBlockedRoutesState(): void {

@@ -275,7 +275,12 @@
 		case "SYNC_BLOCKED_ROUTE_RULES":
       await ensureSettings();
 			await syncBlockedRouteRules();
-			return { ok: true, statuses: blockingStatus, installedCount: (await chrome.declarativeNetRequest.getSessionRules()).length };
+			return {
+        ok: true,
+        statuses: blockingStatus,
+        installedCount: installedBlockedRuleCount,
+        syncError: blockingSyncError
+      };
 		case "GET_TAB_BLOCKED_ROUTES_COUNT": {
       await ensureSettings();
       await blockingSync.catch(() => {});
@@ -371,6 +376,7 @@
 
   let blockingSync = Promise.resolve();
   let blockingStatus: { value: string; state: string; message: string }[] = [];
+  let blockingSyncError = "";
   let installedBlockedRuleCount = 0;
   let excludedBlockedTabIds = new Set<number>();
   let lastBlockingBroadcastKey = "0:";
@@ -408,6 +414,7 @@
   function syncBlockedRouteRules(): Promise<void> {
     blockingSync = blockingSync.catch(() => {}).then(installBlockedRules);
     return blockingSync.catch(error => {
+      blockingSyncError = String(error);
       blockingStatus = settingsCache.current.blockedRoutes.map(entry => ({value: entry.value, state: "saved", message: `Could not synchronize with Chrome: ${String(error)}`}));
     });
   }
@@ -464,10 +471,12 @@
     try {
       await dnr.updateSessionRules({removeRuleIds: existing.filter(rule => rule.id >= BLOCKED_ROUTE_RULE_ID_BASE).map(rule => rule.id), addRules: rules});
       blockingStatus = statuses;
+      blockingSyncError = "";
       installedBlockedRuleCount = rules.length;
       excludedBlockedTabIds = new Set(ignoredTabIds);
     } catch (error) {
       const retainedRules = existing.filter(rule => rule.id >= BLOCKED_ROUTE_RULE_ID_BASE);
+      blockingSyncError = String(error);
       installedBlockedRuleCount = retainedRules.length;
       excludedBlockedTabIds = new Set(retainedRules.flatMap(rule => rule.condition.excludedTabIds ?? []));
       blockingStatus = statuses.map(status =>
