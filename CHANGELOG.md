@@ -7,7 +7,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ## [1.3.0] - 2026-11-29
 
 ### Added
-- **Popup version footer & unsaved-changes indicator:** Displays the installed extension version in the popup footer, highlights **Save settings** with an unsaved-changes banner when edits diverge from saved settings, and adds editor-scoped `Cmd/Ctrl+S` quick-save support.
+- **Popup version footer & sticky unsaved-changes banner:** Displays the installed extension version in the popup footer, pins a sticky bottom banner with a quick **Save** button whenever edits diverge from saved settings, highlights **Save settings**, and adds editor-scoped `Cmd/Ctrl+S` quick-save support.
 - **Toggle shortcut & quick customization:** Added a `toggle-widget` keyboard command (`Alt+Shift+A`, or `⌥⇧A` on macOS) to expand or collapse the in-page widget, dynamic shortcut display in the popup and pull-tab tooltip, and a one-click **Change** button opening `chrome://extensions/shortcuts`.
 - **Active blocked-route banner:** Displays a compact indicator (e.g., `⊘ 2 routes blocked`) in the widget header driven by Chrome's actually installed DNR session rules for the current tab, with sync-failure reporting in the popup.
 - **Duplicate bundle load warnings:** Reconciles tracked network requests with Resource Timing to surface `Loaded N×` / `Requested N×` warnings for repeated script URLs and a `N URLs matched` badge when a broad pattern matches multiple distinct URLs.

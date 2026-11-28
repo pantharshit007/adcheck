@@ -25,6 +25,7 @@ Current stack:
 - `popup.html`: popup markup
 - `TODO.md`: deferred work and backlog notes
 - `CHANGELOG.md`: release history starting from v1.3.0
+- `docs/release-notes.md`: GitHub Pages release notes starting from v1.3.0
 - `dist/`: unpacked extension build output
 
 ## Build And Validation
@@ -37,7 +38,7 @@ Use these commands from the repo root:
 
 When making code changes, prefer running `npm run typecheck` and `npm run build` before finishing.
 
-For new changes/feature/bug-fix make sure to bump the package version in `package.json` and `manifest.json` and update `CHANGELOG.md` in the PR.
+For new changes/feature/bug-fix make sure to bump the package version in `package.json` and `manifest.json` and update `CHANGELOG.md` and `docs/release-notes.md` in the PR.
 
 ## Working Conventions
 

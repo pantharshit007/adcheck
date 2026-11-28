@@ -14,8 +14,13 @@ AdCheck provides a suite of tools for robust and efficient ad checking:
 - **[Configuration Settings](features/settings.md)**: Define custom bundles, script names, DOM IDs, CSS classes, cookies, local storage keys, and window globals to track.
 - **[Site Overrides](features/site-overrides.md)**: Visually pick elements on a page and inject custom HTML or scripts before, after, or inside them.
 
+## Release Notes
+
+Stay up to date with what's new in each version of AdCheck in the **[Release Notes](release-notes.md)** (latest: **v1.3.0**).
+
 ## Important Links
 
 - [Installation Guide](installation.md)
+- [Release Notes](release-notes.md)
 - [Privacy Policy](privacy.md)
 - [GitHub Repository](https://github.com/pantharshit007/adcheck)
