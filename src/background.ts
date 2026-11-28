@@ -376,11 +376,10 @@
   let lastBlockingBroadcastKey = "0:";
 
   function getInstalledBlockedCountForTab(tabId: number): number {
-    const settings = settingsCache.current;
-    if (!settings.enabled || !settings.blockedRoutesEnabled) {
+    if (installedBlockedRuleCount <= 0) {
       return 0;
     }
-    if (excludedBlockedTabIds.has(tabId) || isIgnoredPage(tabPages.get(tabId), settings)) {
+    if (excludedBlockedTabIds.has(tabId)) {
       return 0;
     }
     return installedBlockedRuleCount;
@@ -471,7 +470,13 @@
       const retainedRules = existing.filter(rule => rule.id >= BLOCKED_ROUTE_RULE_ID_BASE);
       installedBlockedRuleCount = retainedRules.length;
       excludedBlockedTabIds = new Set(retainedRules.flatMap(rule => rule.condition.excludedTabIds ?? []));
-      blockingStatus = statuses.map(status => status.state === "installed" ? {...status, state: "saved", message: `Installation failed: ${String(error)}`} : status);
+      blockingStatus = statuses.map(status =>
+        status.state === "installed"
+          ? {...status, state: "saved", message: `Installation failed: ${String(error)}`}
+          : retainedRules.length > 0 && status.state === "disabled"
+            ? {...status, state: "saved", message: `Removal failed (${retainedRules.length} ${retainedRules.length === 1 ? "rule" : "rules"} still active in Chrome): ${String(error)}`}
+            : status
+      );
     }
     void notifyBlockedRoutesUpdated(tabs);
   }

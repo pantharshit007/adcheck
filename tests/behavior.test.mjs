@@ -456,9 +456,25 @@ test('duplicate bundle loads reconcile timing + history, distinguish distinct UR
   assert.equal(timingWithActive.status, 'pass');
   assert.equal(timingWithActive.loadCount, 1);
   assert.equal(timingWithActive.requestCount, 2);
+
+  // [opaque, 200] with one tracked 200 matches 200<->200 first so confirmed loadCount stays 1
+  f.api.state.networkState.activeRequests = [];
+  f.api.state.networkState.history = [
+    {...request(10, {url: 'https://cdn.test/script.js'}), resourceType: 'script', status: 'completed', statusCode: 200, loadTimeMs: 12}
+  ];
+  f.context.performance = {
+    getEntriesByType: () => [
+      {initiatorType: 'script', name: 'https://cdn.test/script.js', responseStatus: 0, duration: 9},
+      {initiatorType: 'script', name: 'https://cdn.test/script.js', responseStatus: 200, duration: 12}
+    ]
+  };
+  const [opaqueBefore200] = f.api.buildBundleResults();
+  assert.equal(opaqueBefore200.status, 'pass');
+  assert.equal(opaqueBefore200.loadCount, 1);
+  assert.equal(opaqueBefore200.requestCount, 2);
 });
 
-test('installed blocked routes count excludes rejected regex rules, ignores tabs, and retains count on update failure', async () => {
+test('installed blocked routes count excludes rejected regex rules, ignores tabs, and retains count on update/removal failure', async () => {
   const b = fixture('background');
   Object.assign(b.api.settingsCache.current, {
     enabled: true,
@@ -468,13 +484,15 @@ test('installed blocked routes count excludes rejected regex rules, ignores tabs
   await b.api.syncBlockedRouteRules();
   assert.equal(b.api.getInstalledBlockedCountForTab(1), 1);
 
-  // If a subsequent updateSessionRules call rejects, Chrome retains the existing 1 rule
+  // If a subsequent updateSessionRules call rejects while disabling blocking, Chrome retains the existing 1 rule
   const origUpdate = b.chrome.declarativeNetRequest.updateSessionRules;
   b.chrome.declarativeNetRequest.updateSessionRules = async () => { throw Error('DNR busy'); };
-  b.api.settingsCache.current.blockedRoutes = [{value: 'ads.js', enabled: true}, {value: 'pixel.js', enabled: true}];
+  b.api.settingsCache.current.blockedRoutesEnabled = false;
   await b.api.syncBlockedRouteRules();
   assert.equal(b.api.getInstalledBlockedCountForTab(1), 1);
+  assert.match(b.api.getStatus()[1].message, /Removal failed/);
   b.chrome.declarativeNetRequest.updateSessionRules = origUpdate;
+  b.api.settingsCache.current.blockedRoutesEnabled = true;
 
   b.api.settingsCache.current.blockedRoutes = [{value: '/ads/g', enabled: true}];
   await b.api.syncBlockedRouteRules();
@@ -490,7 +508,10 @@ test('installed blocked routes count excludes rejected regex rules, ignores tabs
   c.api.state.settings.blockedRoutesEnabled = true;
   c.api.state.installedBlockedRoutesCount = 2;
   assert.equal(c.api.getActiveBlockedRouteCount(), 2);
+  // Even if blockedRoutesEnabled is false, retained Chrome rules still surface until removed
   c.api.state.settings.blockedRoutesEnabled = false;
+  assert.equal(c.api.getActiveBlockedRouteCount(), 2);
+  c.api.state.installedBlockedRoutesCount = 0;
   assert.equal(c.api.getActiveBlockedRouteCount(), 0);
 });
 

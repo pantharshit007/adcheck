@@ -675,7 +675,7 @@
 	}
 
 	async function refreshInstalledBlockedRoutesCount(): Promise<void> {
-		if (!state.settings.enabled || !state.settings.blockedRoutesEnabled || shouldIgnoreCurrentPage(state.settings)) {
+		if (!state.settings.enabled || shouldIgnoreCurrentPage(state.settings)) {
 			if (state.installedBlockedRoutesCount !== 0) {
 				state.installedBlockedRoutesCount = 0;
 				renderWidget();
@@ -906,6 +906,9 @@
       const matchingPerfEntries = performanceEntries.filter(entry =>
         entry.initiatorType === "script" && AdCheckShared.matchesBundle(bundleName, entry.name, "script"));
       const extraPerfEntries: { entry: PerformanceResourceTiming; url: string; statusCode: number; loadTimeMs: number }[] = [];
+      const opaquePerfCandidates: { entry: PerformanceResourceTiming; url: string; statusCode: number; loadTimeMs: number }[] = [];
+      // Pass 1: pair known HTTP status buckets first so an opaque timing entry
+      // cannot consume a tracked 2xx/3xx match before a known 200 timing entry.
       for (const entry of matchingPerfEntries) {
         const url = AdCheckShared.redactRequestUrl(entry.name) || entry.name;
         const statusCode = entry.responseStatus ?? 0;
@@ -915,27 +918,29 @@
             bucket.pass--;
             continue;
           }
+          extraPerfEntries.push({ entry, url, statusCode, loadTimeMs: Math.round(entry.duration) });
         } else if (statusCode >= 400) {
           if (bucket && bucket.fail > 0) {
             bucket.fail--;
             continue;
           }
-        } else if (bucket) {
-          if (bucket.pass > 0) {
-            bucket.pass--;
-            continue;
-          }
-          if (bucket.fail > 0) {
-            bucket.fail--;
-            continue;
-          }
+          extraPerfEntries.push({ entry, url, statusCode, loadTimeMs: Math.round(entry.duration) });
+        } else {
+          opaquePerfCandidates.push({ entry, url, statusCode, loadTimeMs: Math.round(entry.duration) });
         }
-        extraPerfEntries.push({
-          entry,
-          url,
-          statusCode,
-          loadTimeMs: Math.round(entry.duration),
-        });
+      }
+      // Pass 2: reconcile opaque (status 0) entries against any remaining unmatched history.
+      for (const item of opaquePerfCandidates) {
+        const bucket = historyBucketsByUrl.get(item.url);
+        if (bucket && bucket.pass > 0) {
+          bucket.pass--;
+          continue;
+        }
+        if (bucket && bucket.fail > 0) {
+          bucket.fail--;
+          continue;
+        }
+        extraPerfEntries.push(item);
       }
 
       const extraPerfConfirmedPass = extraPerfEntries.filter(item => item.statusCode >= 200 && item.statusCode < 400);
@@ -2223,7 +2228,7 @@
 	}
 
 	function getActiveBlockedRouteCount(): number {
-		if (!state.settings.enabled || !state.settings.blockedRoutesEnabled || shouldIgnoreCurrentPage(state.settings)) {
+		if (!state.settings.enabled || shouldIgnoreCurrentPage(state.settings)) {
 			return 0;
 		}
 		return state.installedBlockedRoutesCount;
