@@ -101,7 +101,11 @@ declare namespace AdCheckShared {
 
   interface BundleCheckResult extends CheckResultBase {
     matchedUrl?: string;
+    matchedUrls?: string[];
     loadTimeMs?: number | null;
+    loadCount?: number;
+    requestCount?: number;
+    duplicateUrlCount?: number;
   }
 
   interface DomCheckResult extends CheckResultBase {
@@ -162,8 +166,13 @@ declare namespace AdCheckShared {
       | "CANCEL_SITE_PICKER"
       | "EXECUTE_SITE_OVERRIDE_SCRIPT"
       | "READ_WINDOW_GLOBALS"
-      | "SYNC_BLOCKED_ROUTE_RULES";
+      | "SYNC_BLOCKED_ROUTE_RULES"
+      | "GET_TAB_BLOCKED_ROUTES_COUNT"
+      | "BLOCKED_ROUTES_UPDATED"
+      | "GET_WIDGET_SHORTCUT"
+      | "TOGGLE_WIDGET";
     allPass?: boolean;
+    installedCount?: number;
     scriptCode?: string;
     scriptCredentials?: RequestCredentials;
     scriptUrl?: string;

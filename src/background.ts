@@ -142,6 +142,47 @@
     return true;
   });
 
+  chrome.commands?.onCommand?.addListener((command) => {
+    if (command === "toggle-widget") {
+      void handleToggleWidgetCommand();
+    }
+  });
+
+  async function handleToggleWidgetCommand(): Promise<void> {
+    const settings = await ensureSettings();
+    if (!settings.enabled) {
+      return;
+    }
+
+    const [activeTab] = await chrome.tabs.query({ active: true, currentWindow: true });
+    if (typeof activeTab?.id !== "number") {
+      return;
+    }
+
+    const page = parsePageUrl(activeTab.url);
+    if (!page || isIgnoredPage(page, settings)) {
+      return;
+    }
+
+    try {
+      await chrome.tabs.sendMessage(activeTab.id, {
+        type: "TOGGLE_WIDGET"
+      } satisfies RuntimeMessage);
+    } catch {
+      // Ignore tabs without an active content script.
+    }
+  }
+
+  async function getWidgetShortcut(): Promise<string> {
+    try {
+      const commands = await chrome.commands?.getAll?.();
+      const toggleCommand = commands?.find((command) => command.name === "toggle-widget");
+      return toggleCommand?.shortcut?.trim() ?? "";
+    } catch {
+      return "";
+    }
+  }
+
 	async function initialize(): Promise<void> {
 		await ensureSettings();
 
@@ -244,7 +285,26 @@
 		case "SYNC_BLOCKED_ROUTE_RULES":
       await ensureSettings();
 			await syncBlockedRouteRules();
-			return { ok: true, statuses: blockingStatus, installedCount: (await chrome.declarativeNetRequest.getSessionRules()).length };
+			return {
+        ok: true,
+        statuses: blockingStatus,
+        installedCount: installedBlockedRuleCount,
+        syncError: blockingSyncError
+      };
+		case "GET_TAB_BLOCKED_ROUTES_COUNT": {
+      await ensureSettings();
+      await blockingSync.catch(() => {});
+      const tabId = sender.tab?.id;
+      if (typeof tabId !== "number") {
+        return { ok: true, installedCount: 0 };
+      }
+      return { ok: true, installedCount: getInstalledBlockedCountForTab(tabId) };
+    }
+		case "GET_WIDGET_SHORTCUT":
+      return {
+        ok: true,
+        shortcut: await getWidgetShortcut()
+      };
 		case "EXECUTE_SITE_OVERRIDE_SCRIPT": {
         const tabId = sender.tab?.id;
         const hasInlineCode = typeof message.scriptCode === "string" && message.scriptCode.trim().length > 0;
@@ -331,9 +391,45 @@
 
   let blockingSync = Promise.resolve();
   let blockingStatus: { value: string; state: string; message: string }[] = [];
+  let blockingSyncError = "";
+  let installedBlockedRuleCount: number | null = null;
+  let excludedBlockedTabIds = new Set<number>();
+  let lastBlockingBroadcastKey = "0:";
+
+  function getInstalledBlockedCountForTab(tabId: number): number {
+    if (!installedBlockedRuleCount || installedBlockedRuleCount <= 0) {
+      return 0;
+    }
+    if (excludedBlockedTabIds.has(tabId)) {
+      return 0;
+    }
+    return installedBlockedRuleCount;
+  }
+
+  async function notifyBlockedRoutesUpdated(tabs: chrome.tabs.Tab[]): Promise<void> {
+    const broadcastKey = `${installedBlockedRuleCount}:${Array.from(excludedBlockedTabIds).sort((a, b) => a - b).join(",")}`;
+    if (broadcastKey === lastBlockingBroadcastKey) {
+      return;
+    }
+    lastBlockingBroadcastKey = broadcastKey;
+    for (const tab of tabs) {
+      if (typeof tab.id !== "number") continue;
+      if (!parsePageUrl(tab.pendingUrl ?? tab.url)) continue;
+      try {
+        await chrome.tabs.sendMessage(tab.id, {
+          type: "BLOCKED_ROUTES_UPDATED",
+          installedCount: getInstalledBlockedCountForTab(tab.id)
+        } satisfies RuntimeMessage);
+      } catch {
+        // Ignore tabs without an active content script.
+      }
+    }
+  }
+
   function syncBlockedRouteRules(): Promise<void> {
     blockingSync = blockingSync.catch(() => {}).then(installBlockedRules);
     return blockingSync.catch(error => {
+      blockingSyncError = String(error);
       blockingStatus = settingsCache.current.blockedRoutes.map(entry => ({value: entry.value, state: "saved", message: `Could not synchronize with Chrome: ${String(error)}`}));
     });
   }
@@ -346,6 +442,9 @@
     // Rules apply on every site except tabs on ignored pages.
     const ignoredTabIds = ids(tabs.filter(tab => isIgnoredPage(parsePageUrl(tab.pendingUrl ?? tab.url), settings)));
     const existing = await dnr.getSessionRules();
+    const existingAdCheckRules = existing.filter(rule => rule.id >= BLOCKED_ROUTE_RULE_ID_BASE);
+    installedBlockedRuleCount = existingAdCheckRules.length;
+    excludedBlockedTabIds = new Set(existingAdCheckRules.flatMap(rule => rule.condition.excludedTabIds ?? []));
     const legacy = await dnr.getDynamicRules();
     // Remove older dynamic rules; AdCheck now installs session rules only.
     await dnr.updateDynamicRules({ removeRuleIds: legacy.filter(rule => rule.id >= BLOCKED_ROUTE_RULE_ID_BASE).map(rule => rule.id) });
@@ -390,9 +489,31 @@
     try {
       await dnr.updateSessionRules({removeRuleIds: existing.filter(rule => rule.id >= BLOCKED_ROUTE_RULE_ID_BASE).map(rule => rule.id), addRules: rules});
       blockingStatus = statuses;
+      blockingSyncError = "";
+      installedBlockedRuleCount = rules.length;
+      excludedBlockedTabIds = new Set(ignoredTabIds);
     } catch (error) {
-      blockingStatus = statuses.map(status => status.state === "installed" ? {...status, state: "saved", message: `Installation failed: ${String(error)}`} : status);
+      const retainedRules = existing.filter(rule => rule.id >= BLOCKED_ROUTE_RULE_ID_BASE);
+      blockingSyncError = String(error);
+      installedBlockedRuleCount = retainedRules.length;
+      excludedBlockedTabIds = new Set(retainedRules.flatMap(rule => rule.condition.excludedTabIds ?? []));
+      const matchesRetainedRule = (entryValue: string): boolean => {
+        const trimmed = entryValue.trim();
+        const slashMatch = trimmed.match(/^\/(.+)\/([a-z]*)$/);
+        const regexSource = slashMatch ? slashMatch[1] : trimmed.startsWith("regex:") ? trimmed.slice("regex:".length) : null;
+        return retainedRules.some(rule =>
+          regexSource !== null ? rule.condition.regexFilter === regexSource : rule.condition.urlFilter === trimmed
+        );
+      };
+      blockingStatus = statuses.map(status =>
+        status.state === "installed"
+          ? {...status, state: "saved", message: `Installation failed: ${String(error)}`}
+          : status.state === "disabled" && matchesRetainedRule(status.value)
+            ? {...status, state: "saved", message: `Removal failed (still active in Chrome): ${String(error)}`}
+            : status
+      );
     }
+    void notifyBlockedRoutesUpdated(tabs);
   }
 
   async function readWindowGlobals(

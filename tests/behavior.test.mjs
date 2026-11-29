@@ -13,11 +13,13 @@ function fixture(kind = 'background') {
   const listeners = {};
   const event = name => ({addListener(fn) {listeners[name] = fn;}});
   let rules = [], dynamic = [], writes = 0, notifications = 0;
+  const sentMessages = [];
   const timers = new Map(); let timerId = 0; const microtasks = [];
   const chrome = {
-    runtime: {onInstalled: event('installed'), onMessage: event('message')},
-    storage: {onChanged: event('settings'), sync: {get: async () => ({}), set: async () => {}}, session: {get: async () => ({}), set: async () => {writes++;}, remove: async () => {}}},
-    tabs: {onActivated: event('activated'), onUpdated: event('updated'), onRemoved: event('removed'), query: async () => [{id: 1, url: 'https://publisher.test/'}], sendMessage: async () => {notifications++;}},
+    runtime: {onInstalled: event('installed'), onMessage: event('message'), getManifest: () => ({version: '1.2.1'})},
+    commands: {onCommand: event('command'), getAll: async () => [{name: 'toggle-widget', shortcut: '⌥⇧A'}]},
+    storage: {onChanged: event('settings'), sync: {get: async () => ({}), set: async () => {}}, local: {get: async () => ({}), set: async () => {}, remove: async () => {}}, session: {get: async () => ({}), set: async () => {writes++;}, remove: async () => {}}},
+    tabs: {onActivated: event('activated'), onUpdated: event('updated'), onRemoved: event('removed'), query: async () => [{id: 1, url: 'https://publisher.test/'}], sendMessage: async (tabId, message) => {notifications++; sentMessages.push({tabId, message});}},
     webRequest: {onBeforeRequest: event('before'), onCompleted: event('completed'), onErrorOccurred: event('error')},
     action: {setBadgeText: async () => {}, setBadgeBackgroundColor: async () => {}, setIcon: async () => {}},
     declarativeNetRequest: {
@@ -28,13 +30,13 @@ function fixture(kind = 'background') {
     }
   };
   const warnings = [];
-  const context = vm.createContext({chrome, console: {...console, warn: (...args) => warnings.push(args)}, URL, queueMicrotask(fn) {microtasks.push(fn);}, navigator: {userAgent: 'Chrome/140'}, self: {importScripts() {}}, setTimeout(fn) {timers.set(++timerId, fn); return timerId;}, clearTimeout(id) {timers.delete(id);}, window: {__ADCHECK_BOOTSTRAPPED__: true, location: {hostname: 'publisher.test'}}, document: {cookie: '', getElementById: () => null, querySelector: selector => {if(selector === '[') throw Error('Invalid selector');return null;}}});
+  const context = vm.createContext({chrome, console: {...console, warn: (...args) => warnings.push(args)}, URL, queueMicrotask(fn) {microtasks.push(fn);}, navigator: {userAgent: 'Chrome/140'}, self: {importScripts() {}}, setTimeout(fn) {timers.set(++timerId, fn); return timerId;}, clearTimeout(id) {timers.delete(id);}, window: {__ADCHECK_BOOTSTRAPPED__: true, location: {hostname: 'publisher.test', href: 'https://publisher.test/'}}, document: {cookie: '', getElementById: () => null, querySelector: selector => {if(selector === '[') throw Error('Invalid selector');return null;}, querySelectorAll: () => []}});
   evaluate(context, 'src/shared/defaults.ts');
-  if (kind === 'background') evaluate(context, 'src/background.ts', 'settingsCache, getTabState, pendingRequests, syncBlockedRouteRules, ensureSettings, unready: () => {trackingReady = false;}, ready: () => {trackingReady = true; for (const event of earlyEvents.splice(0)) event();}, getStatus: () => blockingStatus, earlyEventCount: () => earlyEvents.length');
+  if (kind === 'background') evaluate(context, 'src/background.ts', 'settingsCache, getTabState, pendingRequests, syncBlockedRouteRules, ensureSettings, getInstalledBlockedCountForTab, getSyncError: () => blockingSyncError, unready: () => {trackingReady = false;}, ready: () => {trackingReady = true; for (const event of earlyEvents.splice(0)) event();}, getStatus: () => blockingStatus, earlyEventCount: () => earlyEvents.length');
   else if (kind === 'popup') evaluate(context, 'src/popup.ts', 'parseBackup');
-  else evaluate(context, 'src/content.ts', 'state, buildSnapshot, buildBundleResults, buildWindowGlobalResults, runChecks, applySettings, executeOverrideScriptsInOrder, teardownSiteOverride, tryApplySiteOverride');
+  else evaluate(context, 'src/content.ts', 'state, copyPayloads, buildSnapshot, buildBundleResults, buildWindowGlobalResults, runChecks, applySettings, persistCollapsedState, loadCollapsedGroups, persistCollapsedGroups, persistCollapsedGroup, executeOverrideScriptsInOrder, teardownSiteOverride, tryApplySiteOverride, getActiveBlockedRouteCount, renderGroup, renderResult, renderWindowGlobalsGroup, renderDuplicateBundleBadge, copyToClipboard');
   if (kind === "background") context.api.ready();
-  return {context, chrome, warnings, listeners, microtasks, api: context.api, shared: context.AdCheckShared, timers, rules: () => rules, writes: () => writes, notifications: () => notifications};
+  return {context, chrome, warnings, listeners, microtasks, api: context.api, shared: context.AdCheckShared, timers, rules: () => rules, writes: () => writes, notifications: () => notifications, sentMessages};
 }
 const request = (id, extra = {}) => ({tabId: 1, requestId: String(id), type: 'script', url: 'https://cdn.test/script.js?secret=123', timeStamp: 100, ...extra});
 
@@ -346,4 +348,315 @@ test('tab closure queues removal after an in-flight storage write', async () => 
   for (const timer of f.timers.values()) timer(); await flush();
   f.listeners.removed(1); release(); await flush();
   assert.deepEqual(stored,{}); assert.equal(f.api.pendingRequests.size,0);
+});
+
+test('duplicate bundle loads reconcile timing + history, distinguish distinct URLs, and handle 404/opaque timing', () => {
+  const f = fixture('content');
+  f.api.state.settings.bundles = ['script.js'];
+  f.api.state.networkState.history = [
+    {...request(1), resourceType: 'script', status: 'completed', statusCode: 200, loadTimeMs: 12},
+    {...request(2), resourceType: 'script', status: 'completed', statusCode: 200, loadTimeMs: 18}
+  ];
+  const [dupPass] = f.api.buildBundleResults();
+  assert.equal(dupPass.loadCount, 2);
+  assert.equal(dupPass.requestCount, 2);
+  assert.match(f.api.renderResult(dupPass), /Loaded 2×/);
+
+  f.api.state.networkState.history = [
+    {...request(1), resourceType: 'script', status: 'completed', statusCode: 200, loadTimeMs: 12},
+    {...request(2), resourceType: 'script', status: 'completed', statusCode: 500, loadTimeMs: 25}
+  ];
+  const [dupMixed] = f.api.buildBundleResults();
+  assert.equal(dupMixed.loadCount, 1);
+  assert.equal(dupMixed.requestCount, 2);
+  assert.match(f.api.renderResult(dupMixed), /Requested 2×/);
+
+  // Two distinct URLs matching a loose pattern should not accuse duplicate installation
+  f.api.state.settings.bundles = ['prebid'];
+  f.api.state.networkState.history = [
+    {...request(1, {url: 'https://cdn.test/prebid-core.js'}), resourceType: 'script', status: 'completed', statusCode: 200, loadTimeMs: 10},
+    {...request(2, {url: 'https://cdn.test/prebid-adapter.js'}), resourceType: 'script', status: 'completed', statusCode: 200, loadTimeMs: 15}
+  ];
+  const [distinctUrls] = f.api.buildBundleResults();
+  assert.equal(distinctUrls.loadCount, 1);
+  assert.equal(distinctUrls.duplicateUrlCount, 2);
+  const distinctHtml = f.api.renderResult(distinctUrls);
+  assert.match(distinctHtml, /2 URLs matched/);
+  assert.doesNotMatch(distinctHtml, /Loaded 2×/);
+  assert.match(distinctHtml, /Show 2 matched URLs/);
+
+  // Timing spanning before tracking + tracked request reconciles without double-counting
+  f.api.state.settings.bundles = ['script.js'];
+  f.context.performance = {
+    getEntriesByType: () => [
+      {initiatorType: 'script', name: 'https://cdn.test/script.js?v=1', responseStatus: 200, duration: 11},
+      {initiatorType: 'script', name: 'https://cdn.test/script.js?v=2', responseStatus: 200, duration: 14}
+    ]
+  };
+  f.api.state.networkState.history = [
+    {...request(3, {url: 'https://cdn.test/script.js'}), resourceType: 'script', status: 'completed', statusCode: 200, loadTimeMs: 14}
+  ];
+  const [reconciled] = f.api.buildBundleResults();
+  assert.equal(reconciled.loadCount, 2);
+  assert.equal(reconciled.requestCount, 2);
+
+  // Resource Timing with 404 followed by 200 + 200 should pass (not fail with Loaded 2×)
+  f.api.state.networkState.history = [];
+  f.context.performance = {
+    getEntriesByType: () => [
+      {initiatorType: 'script', name: 'https://cdn.test/script.js', responseStatus: 404, duration: 5},
+      {initiatorType: 'script', name: 'https://cdn.test/script.js', responseStatus: 200, duration: 12},
+      {initiatorType: 'script', name: 'https://cdn.test/script.js', responseStatus: 200, duration: 15}
+    ]
+  };
+  const [perfMixed] = f.api.buildBundleResults();
+  assert.equal(perfMixed.status, 'pass');
+  assert.equal(perfMixed.loadCount, 2);
+  assert.equal(perfMixed.requestCount, 3);
+
+  // Opaque Resource Timing (responseStatus === 0) counts toward requestCount, not confirmed Loaded N×
+  f.context.performance = {
+    getEntriesByType: () => [
+      {initiatorType: 'script', name: 'https://cdn.test/script.js', responseStatus: 0, duration: 10},
+      {initiatorType: 'script', name: 'https://cdn.test/script.js', responseStatus: 0, duration: 12}
+    ]
+  };
+  const [perfOpaque] = f.api.buildBundleResults();
+  assert.equal(perfOpaque.status, 'pass');
+  assert.equal(perfOpaque.loadCount, 0);
+  assert.equal(perfOpaque.requestCount, 2);
+  assert.match(f.api.renderResult(perfOpaque), /Requested 2×/);
+
+  // History 404 paired with timing [404, 200] keeps the 200 as extra
+  f.api.state.networkState.history = [
+    {...request(1, {url: 'https://cdn.test/script.js'}), resourceType: 'script', status: 'completed', statusCode: 404, loadTimeMs: 5}
+  ];
+  f.context.performance = {
+    getEntriesByType: () => [
+      {initiatorType: 'script', name: 'https://cdn.test/script.js', responseStatus: 404, duration: 5},
+      {initiatorType: 'script', name: 'https://cdn.test/script.js', responseStatus: 200, duration: 12}
+    ]
+  };
+  const [paired404] = f.api.buildBundleResults();
+  assert.equal(paired404.status, 'pass');
+  assert.equal(paired404.loadCount, 1);
+  assert.equal(paired404.requestCount, 2);
+
+  // Earlier timing 200 is not dropped by a later in-flight request for the same URL
+  f.api.state.networkState.history = [];
+  f.api.state.networkState.activeRequests = [
+    {requestId: 'inflight', resourceType: 'script', url: 'https://cdn.test/script.js', startedAt: 200}
+  ];
+  f.context.performance = {
+    getEntriesByType: () => [
+      {initiatorType: 'script', name: 'https://cdn.test/script.js', responseStatus: 200, duration: 10}
+    ]
+  };
+  const [timingWithActive] = f.api.buildBundleResults();
+  assert.equal(timingWithActive.status, 'pass');
+  assert.equal(timingWithActive.loadCount, 1);
+  assert.equal(timingWithActive.requestCount, 2);
+
+  // [opaque, 200] with one tracked 200 matches 200<->200 first so confirmed loadCount stays 1
+  f.api.state.networkState.activeRequests = [];
+  f.api.state.networkState.history = [
+    {...request(10, {url: 'https://cdn.test/script.js'}), resourceType: 'script', status: 'completed', statusCode: 200, loadTimeMs: 12}
+  ];
+  f.context.performance = {
+    getEntriesByType: () => [
+      {initiatorType: 'script', name: 'https://cdn.test/script.js', responseStatus: 0, duration: 9},
+      {initiatorType: 'script', name: 'https://cdn.test/script.js', responseStatus: 200, duration: 12}
+    ]
+  };
+  const [opaqueBefore200] = f.api.buildBundleResults();
+  assert.equal(opaqueBefore200.status, 'pass');
+  assert.equal(opaqueBefore200.loadCount, 1);
+  assert.equal(opaqueBefore200.requestCount, 2);
+});
+
+test('installed blocked routes count excludes rejected regex rules, ignores tabs, and retains count on update/removal failure', async () => {
+  const b = fixture('background');
+  Object.assign(b.api.settingsCache.current, {
+    enabled: true,
+    blockedRoutesEnabled: true,
+    blockedRoutes: [{value: '/ads/g', enabled: true}, {value: 'ads.js', enabled: true}]
+  });
+  await b.api.syncBlockedRouteRules();
+  assert.equal(b.api.getInstalledBlockedCountForTab(1), 1);
+
+  // If a subsequent updateSessionRules call rejects while disabling blocking (even with all routes deleted),
+  // Chrome retains the existing 1 rule and reports syncError
+  const origUpdate = b.chrome.declarativeNetRequest.updateSessionRules;
+  b.chrome.declarativeNetRequest.updateSessionRules = async () => { throw Error('DNR busy'); };
+  b.api.settingsCache.current.blockedRoutesEnabled = false;
+  b.api.settingsCache.current.blockedRoutes = [];
+  await b.api.syncBlockedRouteRules();
+  assert.equal(b.api.getInstalledBlockedCountForTab(1), 1);
+  assert.match(b.api.getSyncError(), /DNR busy/);
+  b.chrome.declarativeNetRequest.updateSessionRules = origUpdate;
+  b.api.settingsCache.current.blockedRoutesEnabled = true;
+
+  // If legacy dynamic-rule cleanup fails after worker restart, existing session rules still count
+  const origGetDynamic = b.chrome.declarativeNetRequest.getDynamicRules;
+  b.chrome.declarativeNetRequest.getDynamicRules = async () => { throw Error('dynamic rules unavailable'); };
+  await b.api.syncBlockedRouteRules();
+  assert.equal(b.api.getInstalledBlockedCountForTab(1), 1);
+  b.chrome.declarativeNetRequest.getDynamicRules = origGetDynamic;
+
+  b.api.settingsCache.current.blockedRoutes = [{value: '/ads/g', enabled: true}];
+  await b.api.syncBlockedRouteRules();
+  assert.equal(b.api.getInstalledBlockedCountForTab(1), 0);
+
+  b.api.settingsCache.current.blockedRoutes = [{value: 'ads.js', enabled: true}];
+  b.api.settingsCache.current.ignoredDomains = ['publisher.test'];
+  await b.api.syncBlockedRouteRules();
+  assert.equal(b.api.getInstalledBlockedCountForTab(1), 0);
+
+  const c = fixture('content');
+  c.api.state.settings.enabled = true;
+  c.api.state.settings.blockedRoutesEnabled = true;
+  c.api.state.installedBlockedRoutesCount = 2;
+  assert.equal(c.api.getActiveBlockedRouteCount(), 2);
+  // Even if blockedRoutesEnabled is false, retained Chrome rules still surface until removed
+  c.api.state.settings.blockedRoutesEnabled = false;
+  assert.equal(c.api.getActiveBlockedRouteCount(), 2);
+  c.api.state.installedBlockedRoutesCount = 0;
+  assert.equal(c.api.getActiveBlockedRouteCount(), 0);
+});
+
+test('overlapping failed widget toggles roll back to the last persisted collapsed state', async () => {
+  const f = fixture('content');
+  f.api.state.settings.widgetCollapsed = false;
+  const rejectors = [];
+  f.chrome.storage.sync.set = () => new Promise((_, reject) => { rejectors.push(reject); });
+
+  const first = f.api.persistCollapsedState(true);
+  const second = f.api.persistCollapsedState(false);
+  const third = f.api.persistCollapsedState(true);
+  // Optimistic value differs from persisted false before rejection
+  assert.equal(f.api.state.settings.widgetCollapsed, true);
+
+  rejectors[0](Error('sync quota'));
+  rejectors[1](Error('sync quota'));
+  rejectors[2](Error('sync quota'));
+  await Promise.all([first, second, third]);
+  assert.equal(f.api.state.settings.widgetCollapsed, false);
+});
+
+test('collapsed widget groups normalize, persist to local storage, and roll back on failure', async () => {
+  const f = fixture('content');
+  assert.deepEqual(
+    JSON.parse(JSON.stringify(f.shared.normalizeCollapsedGroups(['cookies', 'cookies', 'invalid', 42, 'bundles']))),
+    ['cookies', 'bundles']
+  );
+
+  let saved = null;
+  f.chrome.storage.local.set = async values => { saved = values[f.shared.WIDGET_COLLAPSED_GROUPS_STORAGE_KEY]; };
+  f.chrome.storage.local.get = async () => ({[f.shared.WIDGET_COLLAPSED_GROUPS_STORAGE_KEY]: saved});
+
+  await f.api.persistCollapsedGroups(['cookies', 'bundles']);
+  assert.deepEqual([...saved], ['cookies', 'bundles']);
+  assert.deepEqual([...(await f.api.loadCollapsedGroups())], ['cookies', 'bundles']);
+
+  // Independent per-group collapse in another tab merges instead of overwriting
+  saved = ['cookies'];
+  f.api.state.collapsedGroups = new Set();
+  await f.api.persistCollapsedGroup('bundles', true);
+  assert.deepEqual([...saved].sort(), ['bundles', 'cookies']);
+
+  // Consecutive failed writes roll back to the last persisted set
+  const rejectors = [];
+  f.chrome.storage.local.set = () => new Promise((_, reject) => { rejectors.push(reject); });
+  const p1 = f.api.persistCollapsedGroups(['cookies']);
+  const p2 = f.api.persistCollapsedGroups([]);
+  rejectors[0](Error('storage error'));
+  rejectors[1](Error('storage error'));
+  await Promise.all([p1, p2]);
+  assert.deepEqual([...f.api.state.collapsedGroups].sort(), ['bundles', 'cookies']);
+});
+
+test('expandable values preserve open state, exact copy payloads, failed-only filter, and collapsible groups', () => {
+  const f = fixture('content');
+  const longCookie = 'line1\r\n' + 'x'.repeat(80);
+  const longUrl = 'https://cdn.example.com/very/long/path/to/ad-delivery-bundle/version/2026/script.js';
+  const cookiePass = {
+    key: 'cookie:uid', label: 'User ID', sourceName: 'uid', status: 'pass',
+    explanation: 'cookie', detail: `Cookie available: "${longCookie.slice(0, 53)}…".`,
+    storageKind: 'cookie', valuePreview: longCookie
+  };
+  const cookieFail = {
+    key: 'cookie:missing', label: 'missing', sourceName: 'missing', status: 'fail',
+    explanation: 'cookie', detail: 'Cookie not found.', failureMessage: 'Cookie not found.',
+    storageKind: 'cookie'
+  };
+  const bundlePass = {
+    key: 'bundle:script.js', label: 'script.js', status: 'pass',
+    explanation: 'bundle', detail: 'Loaded', matchedUrl: longUrl, matchedUrls: [longUrl], loadTimeMs: 10, loadCount: 1, requestCount: 1
+  };
+
+  f.api.state.openDisclosures.add('disclosure:cookie:uid');
+  const cookieHtml = f.api.renderResult(cookiePass);
+  assert.match(cookieHtml, /Show full value/);
+  assert.match(cookieHtml, /data-disclosure-key="disclosure:cookie:uid" open/);
+  assert.match(cookieHtml, /data-copy-id="storage-val:cookie:uid"/);
+  // Payload stored in JS Map preserves embedded \r\n without HTML attribute normalization
+  assert.equal(f.api.copyPayloads.get('storage-val:cookie:uid'), longCookie);
+  assert.equal(f.api.copyPayloads.get('source-name:cookie:uid'), 'uid');
+
+  const bundleHtml = f.api.renderResult(bundlePass);
+  assert.match(bundleHtml, /Show full URL/);
+  assert.match(bundleHtml, /Copy URL/);
+  assert.equal(f.api.copyPayloads.get('bundle-url:bundle:script.js'), longUrl);
+
+  // Filter to failed only
+  f.api.state.filterMode = 'failed';
+  const filteredGroup = f.api.renderGroup('cookies', 'Cookies', 'desc', [cookiePass, cookieFail]);
+  assert.doesNotMatch(filteredGroup, /User ID/);
+  assert.match(filteredGroup, /missing/);
+  assert.match(filteredGroup, /1 failed/);
+
+  // Collapsed group
+  f.api.state.filterMode = 'all';
+  f.api.state.collapsedGroups.add('cookies');
+  const collapsedGroup = f.api.renderGroup('cookies', 'Cookies', 'desc', [cookiePass, cookieFail]);
+  assert.match(collapsedGroup, /adcheck-group is-collapsed/);
+  assert.match(collapsedGroup, /aria-expanded="false"/);
+});
+
+test('toggle-widget keyboard command notifies active non-ignored tab only when enabled', async () => {
+  const f = fixture('background');
+  const settings = {...f.shared.cloneDefaultSettings(), enabled: true};
+  f.chrome.storage.sync.get = async () => ({'adcheck-settings': settings});
+
+  // Enabled on normal tab -> sends TOGGLE_WIDGET
+  f.listeners.command('toggle-widget');
+  await flush();
+  assert.equal(f.sentMessages.length, 1);
+  assert.equal(f.sentMessages[0].tabId, 1);
+  assert.equal(f.sentMessages[0].message.type, 'TOGGLE_WIDGET');
+
+  // Ignored tab -> does not send
+  f.api.settingsCache.current.ignoredDomains = ['publisher.test'];
+  f.chrome.storage.sync.get = async () => ({'adcheck-settings': {...settings, ignoredDomains: ['publisher.test']}});
+  f.listeners.command('toggle-widget');
+  await flush();
+  assert.equal(f.sentMessages.length, 1);
+
+  // Disabled -> does not send
+  f.chrome.storage.sync.get = async () => ({'adcheck-settings': {...settings, enabled: false}});
+  f.listeners.command('toggle-widget');
+  await flush();
+  assert.equal(f.sentMessages.length, 1);
+
+  // GET_WIDGET_SHORTCUT returns the active Chrome command shortcut (or empty string if unset)
+  const shortcutResponse = await new Promise(resolve => {
+    f.listeners.message({type: 'GET_WIDGET_SHORTCUT'}, {}, resolve);
+  });
+  assert.deepEqual(JSON.parse(JSON.stringify(shortcutResponse)), {ok: true, shortcut: '⌥⇧A'});
+
+  f.chrome.commands.getAll = async () => [{name: 'toggle-widget', shortcut: ''}];
+  const unsetResponse = await new Promise(resolve => {
+    f.listeners.message({type: 'GET_WIDGET_SHORTCUT'}, {}, resolve);
+  });
+  assert.deepEqual(JSON.parse(JSON.stringify(unsetResponse)), {ok: true, shortcut: ''});
 });
