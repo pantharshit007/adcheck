@@ -162,7 +162,7 @@ description: Release notes and changelog for AdCheck.
             <p class="rn-section-title">Improvements</p>
             <ul class="rn-items">
               <li>Removed the redundant Source link from the popup footer while keeping Report and the version indicator.</li>
-              <li>Updated extension install buttons in docs and README to open in a new tab and refreshed feature documentation.</li>
+              <li>Updated the docs site install button to open in a new tab and refreshed feature documentation.</li>
             </ul>
           </div>
         </details>

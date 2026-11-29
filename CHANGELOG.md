@@ -16,4 +16,4 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 - Removed the **Source** GitHub link from the popup footer while keeping **Report** and the version footer.
-- Updated extension install buttons in `README.md` and `docs/index.md` to open in a new tab with `target="_blank" rel="noopener noreferrer"`, and refreshed feature docs in `docs/`.
+- Updated the docs site install button (`docs/index.md`) to open in a new tab with `target="_blank" rel="noopener noreferrer"`, and refreshed feature docs in `docs/`.

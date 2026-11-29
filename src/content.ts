@@ -172,31 +172,13 @@
 			return undefined;
 		});
 
-		await syncSiteOverride();
-		const [settings, collapsedGroups] = await Promise.all([
-			loadSettings(),
-			loadCollapsedGroups(),
-		]);
-		lastPersistedCollapsedGroups = [...collapsedGroups];
-		state.collapsedGroups = new Set(collapsedGroups);
-
-		// The Navigation API also sees URL changes made by the page's History API.
-		pageWindow.navigation?.addEventListener("currententrychange", () => {
-			const shouldShow = state.settings.enabled && !shouldIgnoreCurrentPage(state.settings);
-			if (shouldShow !== Boolean(state.root)) {
-				void updateWidgetForCurrentPage();
-			}
-		});
-
-		await applySettings(settings);
-		resolveReady();
-
+		let collapsedGroupsUpdatedFromEvent = false;
 		chrome.storage.onChanged.addListener((changes, areaName) => {
 			if (areaName === "sync" && changes[AdCheckShared.STORAGE_KEY]) {
 				const merged = AdCheckShared.mergeSettings(
 					changes[AdCheckShared.STORAGE_KEY].newValue as Partial<Settings>,
 				);
-				void applySettings(merged);
+				void ready.then(() => applySettings(merged));
 			}
 
 			if (areaName === "local" && changes[AdCheckShared.SITE_OVERRIDE_STORAGE_KEY]) {
@@ -204,6 +186,7 @@
 			}
 
 			if (areaName === "local" && changes[AdCheckShared.WIDGET_COLLAPSED_GROUPS_STORAGE_KEY]) {
+				collapsedGroupsUpdatedFromEvent = true;
 				const nextGroups = AdCheckShared.normalizeCollapsedGroups(
 					changes[AdCheckShared.WIDGET_COLLAPSED_GROUPS_STORAGE_KEY].newValue,
 				);
@@ -213,6 +196,33 @@
 				renderWidget();
 			}
 		});
+
+		await syncSiteOverride();
+		const [settings, collapsedGroups] = await Promise.all([
+			loadSettings(),
+			loadCollapsedGroups(),
+		]);
+		if (!collapsedGroupsUpdatedFromEvent) {
+			lastPersistedCollapsedGroups = [...collapsedGroups];
+			state.collapsedGroups = new Set(collapsedGroups);
+		}
+
+		// The Navigation API also sees URL changes made by the page's History API.
+		pageWindow.navigation?.addEventListener("currententrychange", () => {
+			const shouldShow = state.settings.enabled && !shouldIgnoreCurrentPage(state.settings);
+			if (shouldShow !== Boolean(state.root)) {
+				void updateWidgetForCurrentPage();
+			}
+		});
+
+		document.addEventListener("visibilitychange", () => {
+			if (document.visibilityState === "visible" && state.root && state.settings.enabled) {
+				void refreshWidgetShortcut();
+			}
+		});
+
+		await applySettings(settings);
+		resolveReady();
 	}
 
 	let overrideGeneration = 0;
@@ -922,15 +932,17 @@
       // loaded before AdCheck started tracking are still counted without double-counting.
       // Resource Timing only records finished responses, so in-flight requests are never
       // subtracted from timing entries, and entries are matched by URL and status bucket.
-      const historyBucketsByUrl = new Map<string, { pass: number; fail: number }>();
+      const historyBucketsByUrl = new Map<string, { pass: number; fail: number; error: number }>();
       for (const entry of matchingHistory) {
         const redacted = AdCheckShared.redactRequestUrl(entry.url) || entry.url;
         if (!redacted) continue;
-        const bucket = historyBucketsByUrl.get(redacted) ?? { pass: 0, fail: 0 };
+        const bucket = historyBucketsByUrl.get(redacted) ?? { pass: 0, fail: 0, error: 0 };
         if (entry.status === "completed" && entry.statusCode !== undefined && entry.statusCode >= 200 && entry.statusCode < 400) {
           bucket.pass++;
         } else if (entry.status === "completed" && (entry.statusCode ?? 0) >= 400) {
           bucket.fail++;
+        } else if (entry.status === "error") {
+          bucket.error++;
         }
         historyBucketsByUrl.set(redacted, bucket);
       }
@@ -960,7 +972,8 @@
           opaquePerfCandidates.push({ entry, url, statusCode, loadTimeMs: Math.round(entry.duration) });
         }
       }
-      // Pass 2: reconcile opaque (status 0) entries against any remaining unmatched history.
+      // Pass 2: reconcile opaque (status 0) entries against any remaining unmatched history
+      // (including tracked transport errors that produced a status-0 timing entry).
       for (const item of opaquePerfCandidates) {
         const bucket = historyBucketsByUrl.get(item.url);
         if (bucket && bucket.pass > 0) {
@@ -971,8 +984,33 @@
           bucket.fail--;
           continue;
         }
+        if (bucket && bucket.error > 0) {
+          bucket.error--;
+          continue;
+        }
         extraPerfEntries.push(item);
       }
+
+      // If an in-flight snapshot entry finished right before Resource Timing was sampled,
+      // deduplicate it against its matching timing entry (by URL + start timestamp) so a
+      // single attempt is not counted twice.
+      const perfTimeOrigin =
+        typeof performance !== "undefined" && typeof performance.timeOrigin === "number"
+          ? performance.timeOrigin
+          : null;
+      const unmatchedActiveEntries = matchingActiveEntries.filter((active) => {
+        if (perfTimeOrigin === null) {
+          return true;
+        }
+        const activeUrl = AdCheckShared.redactRequestUrl(active.url) || active.url;
+        return !extraPerfEntries.some((item) => {
+          if (item.url !== activeUrl || typeof item.entry.startTime !== "number") {
+            return false;
+          }
+          const perfStartedAt = perfTimeOrigin + item.entry.startTime;
+          return Math.abs(perfStartedAt - active.startedAt) <= 1000;
+        });
+      });
 
       const extraPerfConfirmedPass = extraPerfEntries.filter(item => item.statusCode >= 200 && item.statusCode < 400);
       const extraPerfConfirmedFail = extraPerfEntries.filter(item => item.statusCode >= 400);
@@ -996,7 +1034,7 @@
       };
 
       for (const entry of matchingHistory) recordRequest(entry.url);
-      for (const entry of matchingActiveEntries) recordRequest(entry.url);
+      for (const entry of unmatchedActiveEntries) recordRequest(entry.url);
       for (const item of extraPerfEntries) recordRequest(item.url);
 
       for (const entry of matchingCompletedEntries) recordConfirmedLoad(entry.url);
@@ -1177,16 +1215,10 @@
 			const status = values.length > 0 ? "pass" : pendingOrFailedStatus();
 			const detail =
 				values.length > 0
-					? values
-							.map(
-								(valueSummary, index) =>
-									`<span class="adcheck-attr-chip-group"><code class="adcheck-code-chip">${escapeHtml(valueSummary.value)}</code>${renderCopyButton(`attr:${attributeName}:${index}`, valueSummary.value, valueSummary.value ? `Copy ${valueSummary.value}` : "Copy empty value", true)}${valueSummary.count > 1 ? `<span class="adcheck-count-badge">×${valueSummary.count}</span>` : ""}</span>`,
-							)
-							.join(" ")
+					? values.map((valueSummary) => valueSummary.value).join(", ")
 					: status === "pending"
 						? "Still scanning the page for this attribute."
 						: "Attribute not found.";
-			const isHtml = values.length > 0;
 
 			return {
 				key: `attribute:${attributeName}`,
@@ -1195,7 +1227,6 @@
 				status,
 				explanation: HELP_COPY.attributes,
 				detail,
-				detailIsHtml: isHtml,
 				failureMessage: status === "fail" ? "Attribute not found." : undefined,
 				attributeName,
 				values,
@@ -1747,7 +1778,7 @@
               <span class="adcheck-group-chevron" aria-hidden="true">›</span>
               <span class="adcheck-group-title-text">${escapeHtml(title)}</span>
             </button>
-            <button class="adcheck-info-btn" type="button" aria-label="About this section">
+            <button class="adcheck-info-btn" type="button" data-info-id="group:${escapeAttribute(groupKey)}" aria-label="About this section">
               <span class="adcheck-info-icon">i</span>
               <span class="adcheck-info-tooltip">${escapeHtml(description)}</span>
             </button>
@@ -1774,9 +1805,16 @@
 			(result as AttributeCheckResult & { detailIsHtml?: boolean }).detailIsHtml === true;
 		const visibleDetail = result.failureMessage
 			? escapeHtml(result.failureMessage)
-			: isHtmlDetail
-				? result.detail
-				: escapeHtml(result.detail);
+			: isAttributeResult(result) && result.values.length > 0
+				? result.values
+						.map(
+							(valueSummary, index) =>
+								`<span class="adcheck-attr-chip-group"><code class="adcheck-code-chip">${escapeHtml(valueSummary.value)}</code>${renderCopyButton(`attr:${result.attributeName}:${index}`, valueSummary.value, valueSummary.value ? `Copy ${valueSummary.value}` : "Copy empty value", true)}${valueSummary.count > 1 ? `<span class="adcheck-count-badge">×${valueSummary.count}</span>` : ""}</span>`,
+						)
+						.join(" ")
+				: isHtmlDetail
+					? result.detail
+					: escapeHtml(result.detail);
 		const detailClass = result.failureMessage
 			? "adcheck-result-detail is-failure"
 			: "adcheck-result-detail";
@@ -1814,9 +1852,7 @@
             <pre class="adcheck-global-value-full adcheck-value-wrap">${escapeHtml(result.valuePreview)}</pre>
           </details>`;
 			}
-			if (result.valuePreview.length > 0) {
-				actionButtons += renderCopyButton(`storage-val:${result.key}`, result.valuePreview, "Copy value");
-			}
+			actionButtons += renderCopyButton(`storage-val:${result.key}`, result.valuePreview, "Copy value");
 		}
 
 		const pathBlock =
@@ -1832,7 +1868,7 @@
             <span class="adcheck-result-label" title="${escapeAttribute(result.sourceName ?? result.label)}">${escapeHtml(result.label)}</span>
             <span class="adcheck-result-pill is-${result.status}">${escapeHtml(result.status)}</span>
             ${duplicateBadge}
-            <button class="adcheck-info-btn" type="button" aria-label="What does this check?">
+            <button class="adcheck-info-btn" type="button" data-info-id="result:${escapeAttribute(result.key)}" aria-label="What does this check?">
               <span class="adcheck-info-icon">i</span>
               <span class="adcheck-info-tooltip">${escapeHtml(result.explanation)}</span>
             </button>
@@ -1940,7 +1976,7 @@
                 <span class="adcheck-result-label" title="${escapeAttribute(result.path)}">${escapeHtml(result.label)}</span>
                 <span class="adcheck-result-pill is-${result.status}">${escapeHtml(result.status)}</span>
                 ${typeBadge}
-                <button class="adcheck-info-btn" type="button" aria-label="What does this check?">
+                <button class="adcheck-info-btn" type="button" data-info-id="result:${escapeAttribute(result.key)}" aria-label="What does this check?">
                   <span class="adcheck-info-icon">i</span>
                   <span class="adcheck-info-tooltip">${escapeHtml(result.explanation)}</span>
                 </button>
@@ -1964,7 +2000,7 @@
               <span class="adcheck-group-chevron" aria-hidden="true">›</span>
               <span class="adcheck-group-title-text">Window globals</span>
             </button>
-            <button class="adcheck-info-btn" type="button" aria-label="About this section">
+            <button class="adcheck-info-btn" type="button" data-info-id="group:${groupKey}" aria-label="About this section">
               <span class="adcheck-info-icon">i</span>
               <span class="adcheck-info-tooltip">Values read from the page's window object</span>
             </button>
@@ -1989,11 +2025,16 @@
 				void runChecks(true);
 			});
 
-		state.shadowRoot
-			.querySelector<HTMLButtonElement>("#adcheckToggleTab")
-			?.addEventListener("click", () => {
-				void persistCollapsedState(!state.settings.widgetCollapsed);
-			});
+		const toggleTab = state.shadowRoot.querySelector<HTMLButtonElement>("#adcheckToggleTab");
+		toggleTab?.addEventListener("click", () => {
+			void persistCollapsedState(!state.settings.widgetCollapsed);
+		});
+		toggleTab?.addEventListener("pointerenter", () => {
+			void refreshWidgetShortcut();
+		});
+		toggleTab?.addEventListener("focus", () => {
+			void refreshWidgetShortcut();
+		});
 
 		state.shadowRoot
 			.querySelector<HTMLButtonElement>("#adcheckSideToggleButton")
@@ -2043,13 +2084,8 @@
 				if (!groupKey) {
 					return;
 				}
-				const next = new Set(state.collapsedGroups);
-				if (next.has(groupKey)) {
-					next.delete(groupKey);
-				} else {
-					next.add(groupKey);
-				}
-				void persistCollapsedGroups(Array.from(next));
+				const shouldCollapse = !state.collapsedGroups.has(groupKey);
+				void persistCollapsedGroup(groupKey, shouldCollapse);
 			});
 		}
 
@@ -2114,6 +2150,9 @@
 		}
 		if (active.dataset.domId) {
 			return `[data-dom-id="${cssEscape(active.dataset.domId)}"]`;
+		}
+		if (active.dataset.infoId) {
+			return `[data-info-id="${cssEscape(active.dataset.infoId)}"]`;
 		}
 		if (active.tagName.toLowerCase() === "summary") {
 			const details = active.closest<HTMLDetailsElement>("details[data-disclosure-key]");
@@ -2567,6 +2606,7 @@
 	let collapsedGroupsPersistGeneration = 0;
 	let lastPersistedCollapsedGroupsGeneration = 0;
 	let lastPersistedCollapsedGroups: string[] = [];
+	let collapsedGroupsSaveQueue: Promise<void> = Promise.resolve();
 
 	async function loadCollapsedGroups(): Promise<string[]> {
 		try {
@@ -2577,6 +2617,58 @@
 		} catch {
 			return [];
 		}
+	}
+
+	function persistCollapsedGroup(groupKey: string, collapsed: boolean): Promise<void> {
+		const validKeys = new Set<string>(AdCheckShared.WIDGET_GROUP_KEYS);
+		if (!validKeys.has(groupKey)) {
+			return Promise.resolve();
+		}
+
+		const generation = ++collapsedGroupsPersistGeneration;
+		const optimistic = new Set(state.collapsedGroups);
+		if (collapsed) {
+			optimistic.add(groupKey);
+		} else {
+			optimistic.delete(groupKey);
+		}
+		state.collapsedGroups = optimistic;
+		renderWidget();
+
+		const task = collapsedGroupsSaveQueue.then(async () => {
+			try {
+				const current = new Set(await loadCollapsedGroups());
+				if (collapsed) {
+					current.add(groupKey);
+				} else {
+					current.delete(groupKey);
+				}
+				const merged = AdCheckShared.normalizeCollapsedGroups(Array.from(current));
+				await chrome.storage.local.set({
+					[AdCheckShared.WIDGET_COLLAPSED_GROUPS_STORAGE_KEY]: merged,
+				});
+				if (generation >= lastPersistedCollapsedGroupsGeneration) {
+					lastPersistedCollapsedGroupsGeneration = generation;
+					lastPersistedCollapsedGroups = [...merged];
+				}
+				if (generation === collapsedGroupsPersistGeneration) {
+					state.collapsedGroups = new Set(merged);
+					renderWidget();
+				}
+			} catch (error: unknown) {
+				if (generation === collapsedGroupsPersistGeneration) {
+					state.collapsedGroups = new Set(lastPersistedCollapsedGroups);
+					renderWidget();
+				}
+				if (isExtensionContextInvalidatedError(error)) {
+					return;
+				}
+
+				console.warn("AdCheck could not save collapsed widget groups:", error);
+			}
+		});
+		collapsedGroupsSaveQueue = task.catch(() => undefined);
+		return task;
 	}
 
 	async function persistCollapsedGroups(nextGroups: string[]): Promise<void> {
@@ -2958,5 +3050,9 @@
 
 	function isStorageResult(result: CheckResultBase): result is StorageCheckResult {
 		return result.key.startsWith("cookie:") || result.key.startsWith("localStorage:");
+	}
+
+	function isAttributeResult(result: CheckResultBase): result is AttributeCheckResult {
+		return result.key.startsWith("attribute:");
 	}
 })();

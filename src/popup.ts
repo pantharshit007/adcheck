@@ -106,6 +106,7 @@
 		savedSettings: Settings;
 		savedSettingsSnapshot: string;
 		importDraftDirty: boolean;
+		formEditRevision: number;
 	} = {
 		activeSite: null,
 		pickedSelection: null,
@@ -114,7 +115,10 @@
 		savedSettings: AdCheckShared.cloneDefaultSettings(),
 		savedSettingsSnapshot: "",
 		importDraftDirty: false,
+		formEditRevision: 0,
 	};
+
+	let persistSettingsQueue: Promise<void> = Promise.resolve();
 
 	void initializePopup();
 
@@ -762,6 +766,7 @@
 			| "blocked-enabled"
 			| "blocked-value";
 		rowIndex: number;
+		rowIdentity: string;
 		selectionStart: number | null;
 		selectionEnd: number | null;
 	}
@@ -794,36 +799,38 @@
 		const selectionEnd = active instanceof HTMLInputElement ? active.selectionEnd : null;
 
 		if (active.hasAttribute("data-accordion-toggle")) {
-			return { expandedSections, focus: { sectionKey, kind: "accordion", rowIndex: 0, selectionStart, selectionEnd } };
+			return { expandedSections, focus: { sectionKey, kind: "accordion", rowIndex: 0, rowIdentity: "", selectionStart, selectionEnd } };
 		}
 		if (active.id === "blockedRoutesToggle") {
-			return { expandedSections, focus: { sectionKey, kind: "blocked-toggle", rowIndex: 0, selectionStart, selectionEnd } };
+			return { expandedSections, focus: { sectionKey, kind: "blocked-toggle", rowIndex: 0, rowIdentity: "", selectionStart, selectionEnd } };
 		}
-		if (active.hasAttribute("data-section-key")) {
+		if (active.hasAttribute("data-section-key") || active.hasAttribute("data-section-label")) {
 			const rows = Array.from(sectionEl.querySelectorAll<HTMLElement>(".adcheck-entry-row"));
-			const rowIndex = Math.max(0, rows.indexOf(active.closest<HTMLElement>(".adcheck-entry-row")!));
-			return { expandedSections, focus: { sectionKey, kind: "section-value", rowIndex, selectionStart, selectionEnd } };
-		}
-		if (active.hasAttribute("data-section-label")) {
-			const rows = Array.from(sectionEl.querySelectorAll<HTMLElement>(".adcheck-entry-row"));
-			const rowIndex = Math.max(0, rows.indexOf(active.closest<HTMLElement>(".adcheck-entry-row")!));
-			return { expandedSections, focus: { sectionKey, kind: "section-label", rowIndex, selectionStart, selectionEnd } };
+			const rowEl = active.closest<HTMLElement>(".adcheck-entry-row");
+			const rowIndex = rowEl ? Math.max(0, rows.indexOf(rowEl)) : 0;
+			const rowIdentity = rowEl?.querySelector<HTMLInputElement>("[data-section-key]")?.value.trim() ?? "";
+			const kind = active.hasAttribute("data-section-key") ? "section-value" : "section-label";
+			return { expandedSections, focus: { sectionKey, kind, rowIndex, rowIdentity, selectionStart, selectionEnd } };
 		}
 		if (active.hasAttribute("data-wg-path") || active.hasAttribute("data-wg-bundle") || active.hasAttribute("data-wg-label")) {
 			const rows = Array.from(sectionEl.querySelectorAll<HTMLElement>(".adcheck-wg-entry-row"));
-			const rowIndex = Math.max(0, rows.indexOf(active.closest<HTMLElement>(".adcheck-wg-entry-row")!));
+			const rowEl = active.closest<HTMLElement>(".adcheck-wg-entry-row");
+			const rowIndex = rowEl ? Math.max(0, rows.indexOf(rowEl)) : 0;
+			const rowIdentity = rowEl?.querySelector<HTMLInputElement>("[data-wg-path]")?.value.trim() ?? "";
 			const kind = active.hasAttribute("data-wg-path")
 				? "wg-path"
 				: active.hasAttribute("data-wg-bundle")
 					? "wg-bundle"
 					: "wg-label";
-			return { expandedSections, focus: { sectionKey, kind, rowIndex, selectionStart, selectionEnd } };
+			return { expandedSections, focus: { sectionKey, kind, rowIndex, rowIdentity, selectionStart, selectionEnd } };
 		}
 		if (active.hasAttribute("data-blocked-route-value") || active.hasAttribute("data-blocked-route-enabled")) {
 			const rows = Array.from(sectionEl.querySelectorAll<HTMLElement>(".adcheck-blocked-route-row"));
-			const rowIndex = Math.max(0, rows.indexOf(active.closest<HTMLElement>(".adcheck-blocked-route-row")!));
+			const rowEl = active.closest<HTMLElement>(".adcheck-blocked-route-row");
+			const rowIndex = rowEl ? Math.max(0, rows.indexOf(rowEl)) : 0;
+			const rowIdentity = rowEl?.querySelector<HTMLInputElement>("[data-blocked-route-value]")?.value.trim() ?? "";
 			const kind = active.hasAttribute("data-blocked-route-value") ? "blocked-value" : "blocked-enabled";
-			return { expandedSections, focus: { sectionKey, kind, rowIndex, selectionStart, selectionEnd } };
+			return { expandedSections, focus: { sectionKey, kind, rowIndex, rowIdentity, selectionStart, selectionEnd } };
 		}
 
 		return { expandedSections, focus: null };
@@ -847,6 +854,18 @@
 			return;
 		}
 
+		const pickRow = (rows: HTMLElement[], valueSelector: string): HTMLElement | undefined => {
+			if (focus.rowIdentity) {
+				const matched = rows.find(
+					(row) => row.querySelector<HTMLInputElement>(valueSelector)?.value.trim() === focus.rowIdentity,
+				);
+				if (matched) {
+					return matched;
+				}
+			}
+			return rows[Math.min(focus.rowIndex, rows.length - 1)];
+		};
+
 		let target: HTMLElement | null = null;
 		if (focus.kind === "accordion") {
 			target = sectionEl.querySelector<HTMLElement>("[data-accordion-toggle]");
@@ -854,16 +873,16 @@
 			target = sectionEl.querySelector<HTMLElement>("#blockedRoutesToggle");
 		} else if (focus.kind === "section-value" || focus.kind === "section-label") {
 			const rows = Array.from(sectionEl.querySelectorAll<HTMLElement>(".adcheck-entry-row"));
-			const row = rows[Math.min(focus.rowIndex, rows.length - 1)];
+			const row = pickRow(rows, "[data-section-key]");
 			target = row?.querySelector<HTMLElement>(focus.kind === "section-value" ? "[data-section-key]" : "[data-section-label]") ?? null;
 		} else if (focus.kind === "wg-path" || focus.kind === "wg-bundle" || focus.kind === "wg-label") {
 			const rows = Array.from(sectionEl.querySelectorAll<HTMLElement>(".adcheck-wg-entry-row"));
-			const row = rows[Math.min(focus.rowIndex, rows.length - 1)];
+			const row = pickRow(rows, "[data-wg-path]");
 			const selector = focus.kind === "wg-path" ? "[data-wg-path]" : focus.kind === "wg-bundle" ? "[data-wg-bundle]" : "[data-wg-label]";
 			target = row?.querySelector<HTMLElement>(selector) ?? null;
 		} else if (focus.kind === "blocked-value" || focus.kind === "blocked-enabled") {
 			const rows = Array.from(sectionEl.querySelectorAll<HTMLElement>(".adcheck-blocked-route-row"));
-			const row = rows[Math.min(focus.rowIndex, rows.length - 1)];
+			const row = pickRow(rows, "[data-blocked-route-value]");
 			target = row?.querySelector<HTMLElement>(focus.kind === "blocked-value" ? "[data-blocked-route-value]" : "[data-blocked-route-enabled]") ?? null;
 		}
 
@@ -919,12 +938,14 @@
 		bindWindowGlobalsActions();
 		restoreFormUiState(previousUiState);
 		formRoot.oninput = (event) => {
+			popupState.formEditRevision++;
 			const target = event.target as HTMLElement | null;
 			if (target instanceof HTMLInputElement && (target.hasAttribute("data-wg-path") || target.hasAttribute("data-section-key"))) target.title = target.value;
 			renderUserScriptWarning();
 			updateUnsavedChangesIndicator();
 		};
 		formRoot.onchange = () => {
+			popupState.formEditRevision++;
 			renderUserScriptWarning();
 			updateUnsavedChangesIndicator();
 		};
@@ -1195,6 +1216,7 @@
 		if (list && list.children.length === 0) {
 			addRow(button.dataset.removeRow ?? "");
 		}
+		popupState.formEditRevision++;
 		updateUnsavedChangesIndicator();
 	}
 
@@ -1208,28 +1230,37 @@
 		await persistSettings(settings, settings.enabled ? "AdCheck enabled." : "AdCheck disabled.");
 	}
 
-	async function persistSettings(settings: Settings, message: string): Promise<void> {
-		try {
-			await chrome.storage.sync.set({
-				[AdCheckShared.STORAGE_KEY]: settings,
-			});
-			await chrome.runtime.sendMessage({
-				type: "SYNC_ACTION_STATE",
-			} satisfies AdCheckShared.RuntimeMessage);
-			renderSettingsForm(settings);
-			setSavedSettingsSnapshot(settings);
-			if (!popupState.importDraftDirty) {
-				populateImportExportInput(settings);
-			}
-			showStatus(message);
-		} catch (error: unknown) {
-			if (isExtensionContextInvalidatedError(error)) {
-				showStatus("Extension reloaded. Reopen the popup.");
-				return;
-			}
+	function persistSettings(settings: Settings, message: string): Promise<void> {
+		const editRevisionAtStart = popupState.formEditRevision;
+		const run = persistSettingsQueue.then(async () => {
+			try {
+				await chrome.storage.sync.set({
+					[AdCheckShared.STORAGE_KEY]: settings,
+				});
+				await chrome.runtime.sendMessage({
+					type: "SYNC_ACTION_STATE",
+				} satisfies AdCheckShared.RuntimeMessage);
+				if (popupState.formEditRevision === editRevisionAtStart) {
+					renderSettingsForm(settings);
+				} else {
+					popupState.currentSettings = settings;
+				}
+				setSavedSettingsSnapshot(settings);
+				if (!popupState.importDraftDirty) {
+					populateImportExportInput(settings);
+				}
+				showStatus(message);
+			} catch (error: unknown) {
+				if (isExtensionContextInvalidatedError(error)) {
+					showStatus("Extension reloaded. Reopen the popup.");
+					return;
+				}
 
-			throw error;
-		}
+				throw error;
+			}
+		});
+		persistSettingsQueue = run.catch(() => undefined);
+		return run;
 	}
 
 	async function applyImportedSettings(): Promise<void> {
@@ -1243,10 +1274,14 @@
 			return;
 		}
 
-    const settings = parseBackup(importExportInput.value);
+    const submittedText = importExportInput.value;
+    const settings = parseBackup(submittedText);
     if (!settings) { showStatus("Invalid JSON settings."); return; }
-    popupState.importDraftDirty = false;
     await persistSettings(settings, "Imported settings applied.");
+    if (importExportInput.value === submittedText) {
+      popupState.importDraftDirty = false;
+      populateImportExportInput(settings);
+    }
   }
 
   async function importSettingsFromFile(): Promise<void> {
@@ -1555,6 +1590,7 @@
 		const removeButton = row.querySelector<HTMLButtonElement>("[data-blocked-route-remove]");
 		removeButton?.addEventListener("click", () => {
 			row.remove();
+			popupState.formEditRevision++;
 			persistBlockedRoutesState();
 			updateUnsavedChangesIndicator();
 		});
@@ -1589,14 +1625,16 @@
       popupState.savedSettings.blockedRoutesEnabled = enabled;
       popupState.savedSettingsSnapshot = serializeSettings(popupState.savedSettings);
       const syncResult = await refreshBlockingStatus();
-      if (enabled) {
+      if (!syncResult || syncResult.installedCount === null) {
+        showStatus("Route blocking setting saved, but installed rules could not be verified.");
+      } else if (enabled) {
         showStatus(
-          syncResult?.syncError
+          syncResult.syncError
             ? "Route blocking turned on, but Chrome could not update rules."
             : "Route blocking turned on.",
         );
-      } else if (syncResult?.syncError || (syncResult?.installedCount ?? 0) > 0) {
-        const remaining = syncResult?.installedCount ?? 0;
+      } else if (syncResult.syncError || syncResult.installedCount > 0) {
+        const remaining = syncResult.installedCount;
         showStatus(
           `Route blocking turned off, but Chrome still has ${remaining} active ${remaining === 1 ? "rule" : "rules"}.`,
         );
@@ -1612,15 +1650,21 @@
     }
   }
 
-  async function refreshBlockingStatus(): Promise<{ installedCount: number; syncError: string } | null> {
+  async function refreshBlockingStatus(): Promise<{ installedCount: number | null; syncError: string } | null> {
     try {
-      const response = await chrome.runtime.sendMessage({type: "SYNC_BLOCKED_ROUTE_RULES"}) as {installedCount?: number; syncError?: string; statuses?: {value: string; state: string; message: string}[]};
+      const response = await chrome.runtime.sendMessage({type: "SYNC_BLOCKED_ROUTE_RULES"}) as {installedCount?: number | null; syncError?: string; statuses?: {value: string; state: string; message: string}[]};
       const summary = document.getElementById("blockingStatus");
-      const installed = response.installedCount ?? 0;
+      const installed = typeof response.installedCount === "number" ? response.installedCount : null;
       const syncError = response.syncError ?? "";
       if (summary) {
-        const baseText = `${installed} ${installed === 1 ? "rule" : "rules"} active in Chrome.`;
-        summary.textContent = syncError ? `${baseText} Sync failed: ${syncError}` : baseText;
+        if (installed === null) {
+          summary.textContent = syncError
+            ? `Could not verify active rules in Chrome (${syncError}).`
+            : "Could not verify active rules in Chrome.";
+        } else {
+          const baseText = `${installed} ${installed === 1 ? "rule" : "rules"} active in Chrome.`;
+          summary.textContent = syncError ? `${baseText} Sync failed: ${syncError}` : baseText;
+        }
       }
       const labels: Record<string, string> = {installed: "Active", saved: "Saved", disabled: "Off", invalid: "Invalid", "omitted-due-to-limit": "Skipped"};
       for (const row of Array.from(document.querySelectorAll<HTMLElement>("[data-blocked-route-row]"))) {
@@ -1738,6 +1782,7 @@
 		if (list && list.children.length === 0) {
 			addWindowGlobalRow();
 		}
+		popupState.formEditRevision++;
 		updateUnsavedChangesIndicator();
 	}
 

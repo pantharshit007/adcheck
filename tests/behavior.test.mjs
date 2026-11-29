@@ -34,7 +34,7 @@ function fixture(kind = 'background') {
   evaluate(context, 'src/shared/defaults.ts');
   if (kind === 'background') evaluate(context, 'src/background.ts', 'settingsCache, getTabState, pendingRequests, syncBlockedRouteRules, ensureSettings, getInstalledBlockedCountForTab, getSyncError: () => blockingSyncError, unready: () => {trackingReady = false;}, ready: () => {trackingReady = true; for (const event of earlyEvents.splice(0)) event();}, getStatus: () => blockingStatus, earlyEventCount: () => earlyEvents.length');
   else if (kind === 'popup') evaluate(context, 'src/popup.ts', 'parseBackup');
-  else evaluate(context, 'src/content.ts', 'state, copyPayloads, buildSnapshot, buildBundleResults, buildWindowGlobalResults, runChecks, applySettings, persistCollapsedState, loadCollapsedGroups, persistCollapsedGroups, executeOverrideScriptsInOrder, teardownSiteOverride, tryApplySiteOverride, getActiveBlockedRouteCount, renderGroup, renderResult, renderWindowGlobalsGroup, renderDuplicateBundleBadge, copyToClipboard');
+  else evaluate(context, 'src/content.ts', 'state, copyPayloads, buildSnapshot, buildBundleResults, buildWindowGlobalResults, runChecks, applySettings, persistCollapsedState, loadCollapsedGroups, persistCollapsedGroups, persistCollapsedGroup, executeOverrideScriptsInOrder, teardownSiteOverride, tryApplySiteOverride, getActiveBlockedRouteCount, renderGroup, renderResult, renderWindowGlobalsGroup, renderDuplicateBundleBadge, copyToClipboard');
   if (kind === "background") context.api.ready();
   return {context, chrome, warnings, listeners, microtasks, api: context.api, shared: context.AdCheckShared, timers, rules: () => rules, writes: () => writes, notifications: () => notifications, sentMessages};
 }
@@ -496,6 +496,13 @@ test('installed blocked routes count excludes rejected regex rules, ignores tabs
   b.chrome.declarativeNetRequest.updateSessionRules = origUpdate;
   b.api.settingsCache.current.blockedRoutesEnabled = true;
 
+  // If legacy dynamic-rule cleanup fails after worker restart, existing session rules still count
+  const origGetDynamic = b.chrome.declarativeNetRequest.getDynamicRules;
+  b.chrome.declarativeNetRequest.getDynamicRules = async () => { throw Error('dynamic rules unavailable'); };
+  await b.api.syncBlockedRouteRules();
+  assert.equal(b.api.getInstalledBlockedCountForTab(1), 1);
+  b.chrome.declarativeNetRequest.getDynamicRules = origGetDynamic;
+
   b.api.settingsCache.current.blockedRoutes = [{value: '/ads/g', enabled: true}];
   await b.api.syncBlockedRouteRules();
   assert.equal(b.api.getInstalledBlockedCountForTab(1), 0);
@@ -517,7 +524,7 @@ test('installed blocked routes count excludes rejected regex rules, ignores tabs
   assert.equal(c.api.getActiveBlockedRouteCount(), 0);
 });
 
-test('two consecutive failed widget toggles roll back to the last persisted collapsed state', async () => {
+test('overlapping failed widget toggles roll back to the last persisted collapsed state', async () => {
   const f = fixture('content');
   f.api.state.settings.widgetCollapsed = false;
   const rejectors = [];
@@ -525,11 +532,14 @@ test('two consecutive failed widget toggles roll back to the last persisted coll
 
   const first = f.api.persistCollapsedState(true);
   const second = f.api.persistCollapsedState(false);
-  assert.equal(f.api.state.settings.widgetCollapsed, false);
+  const third = f.api.persistCollapsedState(true);
+  // Optimistic value differs from persisted false before rejection
+  assert.equal(f.api.state.settings.widgetCollapsed, true);
 
   rejectors[0](Error('sync quota'));
   rejectors[1](Error('sync quota'));
-  await Promise.all([first, second]);
+  rejectors[2](Error('sync quota'));
+  await Promise.all([first, second, third]);
   assert.equal(f.api.state.settings.widgetCollapsed, false);
 });
 
@@ -547,6 +557,12 @@ test('collapsed widget groups normalize, persist to local storage, and roll back
   await f.api.persistCollapsedGroups(['cookies', 'bundles']);
   assert.deepEqual([...saved], ['cookies', 'bundles']);
   assert.deepEqual([...(await f.api.loadCollapsedGroups())], ['cookies', 'bundles']);
+
+  // Independent per-group collapse in another tab merges instead of overwriting
+  saved = ['cookies'];
+  f.api.state.collapsedGroups = new Set();
+  await f.api.persistCollapsedGroup('bundles', true);
+  assert.deepEqual([...saved].sort(), ['bundles', 'cookies']);
 
   // Consecutive failed writes roll back to the last persisted set
   const rejectors = [];

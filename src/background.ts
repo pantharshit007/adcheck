@@ -392,12 +392,12 @@
   let blockingSync = Promise.resolve();
   let blockingStatus: { value: string; state: string; message: string }[] = [];
   let blockingSyncError = "";
-  let installedBlockedRuleCount = 0;
+  let installedBlockedRuleCount: number | null = null;
   let excludedBlockedTabIds = new Set<number>();
   let lastBlockingBroadcastKey = "0:";
 
   function getInstalledBlockedCountForTab(tabId: number): number {
-    if (installedBlockedRuleCount <= 0) {
+    if (!installedBlockedRuleCount || installedBlockedRuleCount <= 0) {
       return 0;
     }
     if (excludedBlockedTabIds.has(tabId)) {
@@ -442,6 +442,9 @@
     // Rules apply on every site except tabs on ignored pages.
     const ignoredTabIds = ids(tabs.filter(tab => isIgnoredPage(parsePageUrl(tab.pendingUrl ?? tab.url), settings)));
     const existing = await dnr.getSessionRules();
+    const existingAdCheckRules = existing.filter(rule => rule.id >= BLOCKED_ROUTE_RULE_ID_BASE);
+    installedBlockedRuleCount = existingAdCheckRules.length;
+    excludedBlockedTabIds = new Set(existingAdCheckRules.flatMap(rule => rule.condition.excludedTabIds ?? []));
     const legacy = await dnr.getDynamicRules();
     // Remove older dynamic rules; AdCheck now installs session rules only.
     await dnr.updateDynamicRules({ removeRuleIds: legacy.filter(rule => rule.id >= BLOCKED_ROUTE_RULE_ID_BASE).map(rule => rule.id) });
@@ -494,11 +497,19 @@
       blockingSyncError = String(error);
       installedBlockedRuleCount = retainedRules.length;
       excludedBlockedTabIds = new Set(retainedRules.flatMap(rule => rule.condition.excludedTabIds ?? []));
+      const matchesRetainedRule = (entryValue: string): boolean => {
+        const trimmed = entryValue.trim();
+        const slashMatch = trimmed.match(/^\/(.+)\/([a-z]*)$/);
+        const regexSource = slashMatch ? slashMatch[1] : trimmed.startsWith("regex:") ? trimmed.slice("regex:".length) : null;
+        return retainedRules.some(rule =>
+          regexSource !== null ? rule.condition.regexFilter === regexSource : rule.condition.urlFilter === trimmed
+        );
+      };
       blockingStatus = statuses.map(status =>
         status.state === "installed"
           ? {...status, state: "saved", message: `Installation failed: ${String(error)}`}
-          : retainedRules.length > 0 && status.state === "disabled"
-            ? {...status, state: "saved", message: `Removal failed (${retainedRules.length} ${retainedRules.length === 1 ? "rule" : "rules"} still active in Chrome): ${String(error)}`}
+          : status.state === "disabled" && matchesRetainedRule(status.value)
+            ? {...status, state: "saved", message: `Removal failed (still active in Chrome): ${String(error)}`}
             : status
       );
     }
