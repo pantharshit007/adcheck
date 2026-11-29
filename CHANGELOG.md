@@ -1,10 +1,10 @@
 # Changelog
 
-All notable changes to AdCheck will be documented in this file, starting from version `1.3.0`.
+All notable changes to AdCheck will be documented in this file, starting from version `1.2.1`.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
-## [1.3.0] - 2026-11-29
+## [1.2.1] - 2026-11-29
 
 ### Added
 - **Popup version footer & sticky unsaved-changes banner:** Displays the installed extension version in the popup footer, pins a sticky bottom banner with a quick **Save** button whenever edits diverge from saved settings, highlights **Save settings**, and adds editor-scoped `Cmd/Ctrl+S` quick-save support.

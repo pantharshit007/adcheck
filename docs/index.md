@@ -16,7 +16,7 @@ AdCheck provides a suite of tools for robust and efficient ad checking:
 
 ## Release Notes
 
-Stay up to date with what's new in each version of AdCheck in the **[Release Notes](release-notes.md)** (latest: **v1.3.0**).
+Stay up to date with what's new in each version of AdCheck in the **[Release Notes](release-notes.md)** (latest: **v1.2.1**).
 
 ## Important Links
 

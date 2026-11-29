@@ -24,8 +24,8 @@ Current stack:
 - `styles.css`: popup and in-page widget styling
 - `popup.html`: popup markup
 - `TODO.md`: deferred work and backlog notes
-- `CHANGELOG.md`: release history starting from v1.3.0
-- `docs/release-notes.md`: GitHub Pages release notes starting from v1.3.0
+- `CHANGELOG.md`: release history starting from v1.2.1
+- `docs/release-notes.md`: GitHub Pages release notes starting from v1.2.1
 - `dist/`: unpacked extension build output
 
 ## Build And Validation

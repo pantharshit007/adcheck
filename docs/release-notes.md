@@ -135,9 +135,9 @@ description: Release notes and changelog for AdCheck.
   <h1 class="rn-heading">Release Notes</h1>
 
   <div class="rn-list">
-    <article class="rn-entry" id="v1-3-0">
+    <article class="rn-entry" id="v1-2-1">
       <div class="rn-date">Nov 29, 2026</div>
-      <div class="rn-version">v1.3.0</div>
+      <div class="rn-version">v1.2.1</div>
       <div class="rn-body">
         <p class="rn-summary">
           Sticky unsaved-changes bar with Cmd/Ctrl+S save, toggle keyboard shortcut, active blocked-route banner, duplicate bundle warnings, expandable values with one-click copy, Failed-only filter, and persistent collapsible groups.

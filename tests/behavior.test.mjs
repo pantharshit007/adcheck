@@ -16,7 +16,7 @@ function fixture(kind = 'background') {
   const sentMessages = [];
   const timers = new Map(); let timerId = 0; const microtasks = [];
   const chrome = {
-    runtime: {onInstalled: event('installed'), onMessage: event('message'), getManifest: () => ({version: '1.3.0'})},
+    runtime: {onInstalled: event('installed'), onMessage: event('message'), getManifest: () => ({version: '1.2.1'})},
     commands: {onCommand: event('command'), getAll: async () => [{name: 'toggle-widget', shortcut: '⌥⇧A'}]},
     storage: {onChanged: event('settings'), sync: {get: async () => ({}), set: async () => {}}, local: {get: async () => ({}), set: async () => {}, remove: async () => {}}, session: {get: async () => ({}), set: async () => {writes++;}, remove: async () => {}}},
     tabs: {onActivated: event('activated'), onUpdated: event('updated'), onRemoved: event('removed'), query: async () => [{id: 1, url: 'https://publisher.test/'}], sendMessage: async (tabId, message) => {notifications++; sentMessages.push({tabId, message});}},
